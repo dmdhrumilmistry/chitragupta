@@ -1,76 +1,160 @@
-# Chitragupta Backend
+# Chitragupta
 
-Chitragupta is a powerful vulnerability management and analysis tool designed to help organizations secure their codebases. It currently focuses on secret scanning and repository management, with an architecture built for scalability and future extensibility.
+Chitragupta is a vulnerability management and analysis tool for the code an
+organization owns. It syncs owners and repositories from GitHub, scans every
+repository's history for leaked secrets with
+[Kubera](https://github.com/dmdhrumilmistry/kubera), and imports Dependabot
+alerts as vulnerabilities, all browsable in an admin site and a REST API.
+
+The backend is a single Rust binary: a web server, a background task worker
+and a task scheduler, on MongoDB and Redis.
 
 ## Features
 
-- **GitHub Organization Sync**: Automatically synchronizes users and repositories from connected GitHub organizations.
-- **Secret Scanning**: Integrates with **Trufflehog** to scan repositories for secrets and sensitive information.
-- **Vulnerability Tracking**: Stores and manages scan results, allowing for tracking of verified and unverified secrets.
-- **Scalable Architecture**: Built with Django, Celery, and Redis to handle large-scale scanning tasks asynchronously.
+- **GitHub sync**: organizations, their members, and every user's and
+  organization's repositories (GitHub App or personal access token).
+- **Secret scanning with Kubera**: 89 built-in detectors over all branches and
+  tags. Scans are incremental: a repository's ref tips are recorded after each
+  scan, so the next scan reads only new commits. Optional verification asks
+  each platform whether a found secret is live.
+- **Dependabot alerts** imported as vulnerabilities with severity, CVSS, CVE
+  and CWE ids, and fixed versions. States set during triage
+  (`false_positive`, `accepted_risk`, ...) survive later imports.
+- **Admin site** at `/admin/`: lists with search, filters and pagination,
+  add/change/delete forms with validation, bulk delete with a cascade preview,
+  users and API tokens, and a task page to queue tasks and read their results.
+- **REST API** at `/api/core/`: list, create, retrieve, update and delete for
+  every model, with filters, search, ordering, pagination, cached lists and
+  an OpenAPI schema at `/api/core/schema.json`.
 
-## Tech Stack
+## How it is built
 
-- **Framework**: Django 5.2
-- **Database**: MongoDB (via `django-mongodb-backend`)
-- **Task Queue**: Celery
-- **Broker/Cache**: Redis
-- **Containerization**: Docker & Docker Compose
-- **Package Management**: UV
+`backend/src/framework` is a small Django-like framework on axum and MongoDB:
 
-## Getting Started
+| Django | Here |
+| --- | --- |
+| Models, fields, `objects` managers | `framework::orm`: `ModelMeta` field declarations, `Objects` / typed `Manager<T>` with `get_or_create`, `update_or_create`, cascading deletes, `field__related__lookups` |
+| Migrations | `chitragupta migrate`: collections and indexes (unique, foreign key, `unique_together`) |
+| `django.contrib.admin` | `framework::admin`: the admin site, driven by each model's `AdminOptions` |
+| `django.contrib.auth` | `framework::auth`: users, model permissions, sessions, CSRF, Django-compatible password hashes (PBKDF2 read and upgraded, Argon2 written) |
+| Django REST framework | `framework::api`: model endpoints, `DjangoModelPermissions`, DRF-style errors and pagination |
+| Signals | `framework::signals`: `post_save` and `post_delete` receivers |
+| Cache framework | `framework::cache`: Redis or in-process, with version keys bumped on writes |
+| Celery, beat, Flower | `framework::tasks`: Redis task queue with at-least-once delivery, worker, cron scheduler, task results in the admin and API |
+| `manage.py` | the `chitragupta` command |
 
-### Prerequisites
+The core app (`backend/src/core`) declares the models, tasks, signals and API
+routes. Its collections and columns are those of the earlier Django version
+(`core_repo`, `owner_id`, `auth_user`, ...), so an existing database is used as
+is: run `chitragupta migrate` and log in with the existing users.
 
-- [Docker](https://www.docker.com/) and Docker Compose
-- [UV](https://github.com/astral-sh/uv) (optional, for local python management)
+## Running with Docker Compose
 
-### Installation & Running
+```bash
+cd backend
+cp .env.sample .env.dev      # set the GitHub App credentials and passwords
+docker compose -f docker-compose.local.yml up -d --build
+docker compose -f docker-compose.local.yml exec -it backend chitragupta createsuperuser
+```
 
-1. **Clone the repository:**
-   ```bash
-   git clone <repository-url>
-   cd chitragupta/backend
-   ```
+This starts MongoDB, Redis, `backend` (the web server on port 8000), `worker`
+and `beat`. Open `http://localhost:8000/admin/`.
+`docker-compose.yml` runs the published image instead of building it.
 
-2. **Environment Configuration:**
-   Copy the sample environment file and configure your secrets.
-   ```bash
-   cp .env.sample .env.dev
-   ```
-   *Note: Ensure you set your `GITHUB_APP_ID`, `GITHUB_PRIVATE_KEY`, and other GitHub App credentials in `.env.dev`.*
+## Running from source
 
-3. **Start the Application:**
-   Use Docker Compose to build and start all services (Backend, Mongo, Redis, Celery Worker, Celery Beat, Flower).
-   ```bash
-   docker compose up -d --build
-   ```
+Needs Rust 1.88 or later, `git`, MongoDB and Redis.
 
-4. **Access the Application:**
-   - **Backend API**: `http://localhost:8000`
-   - **Flower (Celery Monitoring)**: `http://localhost:5555`
+```bash
+cd backend
+export MONGODB_URI=mongodb://127.0.0.1:27017 REDIS_URL=redis://127.0.0.1:6379/1 BROKER_URL=redis://127.0.0.1:6379/2
+cargo run -- createsuperuser
+cargo run -- all             # web server, worker and scheduler in one process
+```
 
-### Development Commands
+In production run `serve`, `worker` and `beat` as separate processes; any
+number of workers can share one Redis queue.
 
-- **Run Migrations:**
-  ```bash
-  docker compose exec backend uv run python manage.py migrate
-  ```
+## Commands
 
-- **Create Superuser:**
-  ```bash
-  docker compose exec backend uv run python manage.py createsuperuser
-  ```
+| Command | |
+| --- | --- |
+| `serve [--no-migrate]` | Web server (migrates first) |
+| `worker [--name N]` | Run queued tasks |
+| `beat` | Queue scheduled tasks |
+| `all` | All three in one process |
+| `migrate` | Create collections and indexes |
+| `createsuperuser [--username U --email E --noinput]` | With `--noinput` the password comes from `DJANGO_SUPERUSER_PASSWORD` |
+| `changepassword USER` | |
+| `create-token USER [--name N]` | API token, shown once |
+| `run-task TASK [--kwargs JSON] [--args JSON] [--queue]` | Run a task now, or queue it |
+| `tasks` | Tasks and the schedule |
+| `check` | Configuration, MongoDB, Kubera detectors, GitHub |
+| `openapi` | Print the OpenAPI schema |
 
-- **Open Python Shell:**
-  ```bash
-  docker compose exec -it backend uv run python manage.py shell -i ipython
-  ```
+## Tasks
 
-## Future Roadmap
+| Task | Arguments | Scheduled (UTC) |
+| --- | --- | --- |
+| `fetch_owner_repos_task` | `instance_pk` | when an owner is created |
+| `scan_repo` | `repo_pk`, `concurrency=10`, `only_verified=false` | |
+| `trigger_secret_scan_for_all_repos` (also `trigger_trufflehog_scan_for_all_repos`) | `concurrency=10`, `only_verified=false` | 00:30 daily |
+| `sync_github_org_users` | | 00:00 daily |
+| `sync_user_repos` | | 00:00 daily |
+| `sync_org_repos` | | 00:00 daily |
+| `fetch_dependabot_alerts` | `asset_pk` | |
+| `sync_dependabot_alerts` | `organization_only=true` | 02:00 daily |
 
-We are actively working on expanding Chitragupta's capabilities. Planned features include:
+Change or disable a schedule entry with `SCHEDULE_<ENTRY>=<cron>|off`, for
+example `SCHEDULE_SYNC_DEPENDABOT_ALERTS=off`.
 
-- **Integration with additional Security Tools**: Support for SAST (Static Application Security Testing) and DAST (Dynamic Application Security Testing) tools.
-- **Enhanced Reporting**: Comprehensive dashboards and reporting for security posture.
-- **Alerting**: Real-time notifications for critical vulnerabilities.
+## REST API
+
+Authenticate with HTTP Basic, an API token (`Authorization: Token <key>`) or
+the admin session (with the `X-CSRFToken` header for writes). Reads need a
+logged-in user unless `API_ANON_READ=true`; writes need the model permission
+(`core.add_repo`, ...). Secret values are masked for everyone but superusers.
+
+```bash
+TOKEN=$(chitragupta create-token admin)
+curl -H "Authorization: Token $TOKEN" 'http://localhost:8000/api/core/secret-scan-results/?is_verified=true&repo__owner__name=acme'
+curl -H "Authorization: Token $TOKEN" -H 'Content-Type: application/json' \
+     -d '{"task_name": "scan_repo", "kwargs": {"repo_pk": "<id>"}}' \
+     http://localhost:8000/api/core/trigger-task/
+```
+
+Endpoints: `repo-owners/`, `repos/`, `assets/`, `secret-scan-results/`,
+`vulnerabilities/`, `trigger-task/`, `tasks/`, `tasks/<id>/`, `schema.json`.
+
+## Configuration
+
+Environment variables (or a `.env` file); `backend/.env.sample` lists them
+all. The main ones:
+
+| Variable | Default | |
+| --- | --- | --- |
+| `MONGODB_URI` or `DB_HOST`, `DB_PORT`, `DB_USERNAME`, `DB_PASSWORD` | `localhost:27017` | |
+| `DB_NAME` | `chitragupta` | |
+| `REDIS_URL` | in-process cache | Cache |
+| `BROKER_URL` (or `CELERY_BROKER_URL`) | in-process queue | Task queue; without it tasks run only inside `all` |
+| `ALLOWED_HOSTS`, `CSRF_TRUSTED_ORIGINS` | `localhost` (`*` with `DEBUG`), `http://localhost:8000` | |
+| `DEBUG` | `false` | |
+| `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY` (or `_PATH`), `GITHUB_APP_INSTALLATION_ID` | | GitHub App |
+| `GITHUB_TOKEN` | | Instead of a GitHub App |
+| `SCAN_VERIFY` | `true` | Check whether found secrets are live |
+| `KUBERA_TEMPLATES`, `KUBERA_DETECTORS`, `KUBERA_EXCLUDE_DETECTORS`, `SCAN_EXCLUDE_PATHS` | | Detector selection |
+| `WORKER_CONCURRENCY`, `TASK_TIME_LIMIT` | `4`, `1800` | |
+
+## Development
+
+```bash
+cd backend
+make test    # needs MongoDB on 127.0.0.1:27017 and Redis on 6379
+make lint
+```
+
+## Roadmap
+
+- More security tools: SAST and DAST.
+- Dashboards and reporting.
+- Alerting on new live secrets and critical vulnerabilities.

@@ -1,0 +1,488 @@
+//! Users, permissions, API tokens and request authentication
+//! (`django.contrib.auth` plus Django REST framework's Basic, Token and
+//! Session authentication).
+//!
+//! Users live in Django's `auth_user` collection with the same fields, so
+//! accounts made with `manage.py createsuperuser` keep working. Model
+//! permissions are codenames (`core.add_repo`) stored on the user in
+//! `permissions`; superusers have every permission.
+
+pub mod hashers;
+pub mod session;
+
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use mongodb::bson::{self, Bson, doc, oid::ObjectId};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::app::{App, AppBuilder};
+use super::orm::meta::{AdminOptions, Field, ModelMeta, OnDelete};
+use super::orm::{Model, OrmError};
+
+pub const USER: &str = "auth.user";
+pub const TOKEN: &str = "framework.apitoken";
+
+pub fn install(b: &mut AppBuilder) {
+    b.register(
+        ModelMeta::new("auth", "user", "user")
+            .field(Field::char("password", 128).hidden().read_only())
+            .field(Field::datetime("last_login").optional().read_only())
+            .field(
+                Field::bool("is_superuser")
+                    .verbose("superuser status")
+                    .help("Designates that this user has all permissions without explicitly assigning them."),
+            )
+            .field(Field::char("username", 150).unique())
+            .field(Field::char("first_name", 150).blank())
+            .field(Field::char("last_name", 150).blank())
+            .field(Field::email("email").blank().verbose("email address"))
+            .field(
+                Field::bool("is_staff")
+                    .verbose("staff status")
+                    .help("Designates whether the user can log into the admin site."),
+            )
+            .field(
+                Field::bool("is_active")
+                    .default(Bson::Boolean(true))
+                    .verbose("active"),
+            )
+            .field(
+                Field::datetime("date_joined")
+                    .default_fn(super::orm::value::now)
+                    .read_only(),
+            )
+            .field(
+                Field::string_list("permissions")
+                    .blank()
+                    .verbose("user permissions")
+                    .help("Permission codenames, one per line (e.g. core.change_repo, or core.* for every core permission)."),
+            )
+            .ordering(&["username"])
+            .display(|d| d.get_str("username").unwrap_or("").to_string())
+            .admin(AdminOptions {
+                list_display: vec!["username", "email", "first_name", "last_name", "is_staff", "is_superuser", "is_active"],
+                search_fields: vec!["username", "first_name", "last_name", "email"],
+                list_filter: vec!["is_staff", "is_superuser", "is_active"],
+                list_per_page: 100,
+                ..Default::default()
+            }),
+    );
+    b.register(
+        ModelMeta::new("framework", "apitoken", "API token")
+            .field(Field::foreign_key("user", USER, OnDelete::Cascade))
+            .field(Field::char("name", 100))
+            .field(Field::char("prefix", 16).read_only())
+            .field(Field::char("key_hash", 64).hidden().read_only().unique())
+            .field(Field::datetime("created_at").auto_now_add())
+            .field(Field::datetime("last_used_at").optional().read_only())
+            .ordering(&["-created_at"])
+            .display(|d| {
+                format!(
+                    "{} ({}…)",
+                    d.get_str("name").unwrap_or(""),
+                    d.get_str("prefix").unwrap_or("")
+                )
+            })
+            .admin(AdminOptions {
+                list_display: vec!["name", "user", "prefix", "created_at", "last_used_at"],
+                search_fields: vec!["name", "prefix", "user__username"],
+                list_filter: vec!["created_at"],
+                list_per_page: 100,
+                ..Default::default()
+            }),
+    );
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct User {
+    #[serde(rename = "_id")]
+    pub id: ObjectId,
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub first_name: String,
+    #[serde(default)]
+    pub last_name: String,
+    #[serde(default)]
+    pub is_staff: bool,
+    #[serde(default)]
+    pub is_superuser: bool,
+    #[serde(default = "default_true")]
+    pub is_active: bool,
+    #[serde(default)]
+    pub last_login: Option<bson::DateTime>,
+    #[serde(default)]
+    pub date_joined: Option<bson::DateTime>,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+}
+
+impl Model for User {
+    const LABEL: &'static str = USER;
+    fn id(&self) -> ObjectId {
+        self.id
+    }
+}
+
+impl User {
+    /// `user.has_perm("core.add_repo")`.
+    pub fn has_perm(&self, perm: &str) -> bool {
+        if !self.is_active {
+            return false;
+        }
+        if self.is_superuser {
+            return true;
+        }
+        let app = perm.split('.').next().unwrap_or("");
+        self.permissions
+            .iter()
+            .any(|p| p == perm || *p == format!("{app}.*"))
+    }
+
+    /// Any permission on the model (whether the admin lists it).
+    pub fn has_module_perms(&self, app_label: &str) -> bool {
+        self.is_active
+            && (self.is_superuser
+                || self
+                    .permissions
+                    .iter()
+                    .any(|p| p.starts_with(&format!("{app_label}."))))
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CreateUserError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Orm(#[from] OrmError),
+}
+
+/// `User.objects.create_user` / `create_superuser`.
+pub async fn create_user(
+    app: &App,
+    username: &str,
+    email: &str,
+    password: Option<&str>,
+    superuser: bool,
+) -> Result<User, CreateUserError> {
+    let username = username.trim();
+    if username.is_empty() || username.chars().count() > 150 {
+        return Err(CreateUserError::Invalid(
+            "username must be 1-150 characters".into(),
+        ));
+    }
+    if !username
+        .chars()
+        .all(|c| c.is_alphanumeric() || "@.+-_".contains(c))
+    {
+        return Err(CreateUserError::Invalid(
+            "username may contain only letters, numbers, and @/./+/-/_ characters".into(),
+        ));
+    }
+    let objects = User::objects(app);
+    if objects.count(doc! {"username": username}).await? > 0 {
+        return Err(CreateUserError::Invalid(
+            "A user with that username already exists.".into(),
+        ));
+    }
+    let password = match password {
+        Some(p) => hashers::make_password(p),
+        None => hashers::make_unusable_password(),
+    };
+    let d = doc! {
+        "username": username,
+        "email": email.trim(),
+        "password": password,
+        "is_staff": superuser,
+        "is_superuser": superuser,
+        "is_active": true,
+    };
+    let d = objects.objects.create(d).await?;
+    Ok(bson::from_document(d).map_err(OrmError::from)?)
+}
+
+pub async fn set_password(app: &App, user_id: ObjectId, raw: &str) -> Result<(), OrmError> {
+    User::objects(app)
+        .update(user_id, doc! {"password": hashers::make_password(raw)})
+        .await?;
+    Ok(())
+}
+
+/// Check credentials; upgrades old hashes and records `last_login` on success.
+pub async fn authenticate(app: &App, username: &str, password: &str) -> Option<User> {
+    let objects = User::objects(app);
+    let Ok(Some(user)) = objects.find_one(doc! {"username": username}).await else {
+        // Spend the same time as a real check so usernames cannot be probed.
+        let _ = hashers::check_password(password, DUMMY_HASH.as_str());
+        return None;
+    };
+    let checked = hashers::check_password(password, &user.password);
+    if !checked.valid || !user.is_active {
+        return None;
+    }
+    let mut set = doc! {"last_login": bson::DateTime::now()};
+    if checked.needs_upgrade {
+        set.insert("password", hashers::make_password(password));
+    }
+    // Direct write: logging in is not an edit of the user (no signals).
+    let _ = app
+        .db
+        .collection::<bson::Document>("auth_user")
+        .update_one(doc! {"_id": user.id}, doc! {"$set": set})
+        .await;
+    Some(user)
+}
+
+static DUMMY_HASH: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| hashers::make_password("dummy password for timing"));
+
+fn hash_key(key: &str) -> String {
+    hex::encode(Sha256::digest(key.as_bytes()))
+}
+
+/// Create an API token; the key is returned once and only its hash stored.
+pub async fn create_token(app: &App, user_id: ObjectId, name: &str) -> Result<String, OrmError> {
+    let key = format!("cg_{}", session::random_token(40));
+    let prefix: String = key.chars().take(10).collect();
+    app.objects(TOKEN)
+        .map_err(|e| OrmError::Bson(e.to_string()))?
+        .create(doc! {
+            "user_id": user_id,
+            "name": name,
+            "prefix": prefix,
+            "key_hash": hash_key(&key),
+            "last_used_at": Bson::Null,
+        })
+        .await?;
+    Ok(key)
+}
+
+async fn user_for_token(app: &App, key: &str) -> Option<User> {
+    let coll = app.db.collection::<bson::Document>("framework_apitoken");
+    let t = coll
+        .find_one_and_update(
+            doc! {"key_hash": hash_key(key)},
+            doc! {"$set": {"last_used_at": bson::DateTime::now()}},
+        )
+        .await
+        .ok()
+        .flatten()?;
+    let user = User::objects(app)
+        .get(t.get_object_id("user_id").ok()?)
+        .await
+        .ok()
+        .flatten()?;
+    user.is_active.then_some(user)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Basic,
+    Token,
+    Session,
+}
+
+/// Who made the request.
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // built once per request
+pub enum Identity {
+    Anonymous,
+    User {
+        user: User,
+        method: Method,
+        session_key: Option<String>,
+    },
+}
+
+impl Identity {
+    pub fn user(&self) -> Option<&User> {
+        match self {
+            Identity::User { user, .. } => Some(user),
+            Identity::Anonymous => None,
+        }
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.user().is_some()
+    }
+
+    pub fn has_perm(&self, perm: &str) -> bool {
+        self.user().is_some_and(|u| u.has_perm(perm))
+    }
+
+    pub fn is_staff(&self) -> bool {
+        self.user().is_some_and(|u| u.is_active && u.is_staff)
+    }
+
+    pub fn is_superuser(&self) -> bool {
+        self.user().is_some_and(|u| u.is_active && u.is_superuser)
+    }
+
+    pub fn session_key(&self) -> Option<&str> {
+        match self {
+            Identity::User { session_key, .. } => session_key.as_deref(),
+            Identity::Anonymous => None,
+        }
+    }
+
+    /// Session-authenticated unsafe requests must carry the CSRF token
+    /// (API clients using Basic or Token auth are exempt, as in DRF).
+    pub fn enforce_csrf(&self, app: &App, headers: &HeaderMap) -> Result<(), AuthError> {
+        match self {
+            Identity::User {
+                method: Method::Session,
+                ..
+            } => session::check_csrf(app, headers, None).map_err(AuthError::Csrf),
+            _ => Ok(()),
+        }
+    }
+
+    /// Resolve the identity of a request.
+    pub async fn from_headers(app: &App, headers: &HeaderMap) -> Result<Identity, AuthError> {
+        if let Some(auth) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        {
+            let (scheme, rest) = auth.split_once(' ').unwrap_or((auth, ""));
+            match scheme.to_ascii_lowercase().as_str() {
+                "basic" => {
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(rest.trim())
+                        .ok()
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .ok_or(AuthError::Invalid(
+                            "Invalid basic header. Credentials not correctly base64 encoded.",
+                        ))?;
+                    let (u, p) = decoded.split_once(':').ok_or(AuthError::Invalid(
+                        "Invalid basic header. Credentials string should not contain spaces.",
+                    ))?;
+                    return match authenticate(app, u, p).await {
+                        Some(user) => Ok(Identity::User {
+                            user,
+                            method: Method::Basic,
+                            session_key: None,
+                        }),
+                        None => Err(AuthError::Invalid("Invalid username/password.")),
+                    };
+                }
+                "token" | "bearer" => {
+                    return match user_for_token(app, rest.trim()).await {
+                        Some(user) => Ok(Identity::User {
+                            user,
+                            method: Method::Token,
+                            session_key: None,
+                        }),
+                        None => Err(AuthError::Invalid("Invalid token.")),
+                    };
+                }
+                _ => {}
+            }
+        }
+        let cookies = session::parse_cookies(headers);
+        if let Some(key) = cookies.get(session::SESSION_COOKIE)
+            && let Some(s) = session::load(app, key).await
+            && let Ok(Some(user)) = User::objects(app).get(s.user_id).await
+            && user.is_active
+        {
+            return Ok(Identity::User {
+                user,
+                method: Method::Session,
+                session_key: Some(s.key),
+            });
+        }
+        Ok(Identity::Anonymous)
+    }
+}
+
+#[derive(Debug)]
+pub enum AuthError {
+    /// Credentials were sent but are wrong.
+    Invalid(&'static str),
+    Csrf(&'static str),
+}
+
+impl IntoResponse for AuthError {
+    fn into_response(self) -> Response {
+        match self {
+            AuthError::Invalid(m) => (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Basic realm=\"api\"")],
+                axum::Json(serde_json::json!({"detail": m})),
+            )
+                .into_response(),
+            AuthError::Csrf(m) => (
+                StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({"detail": m})),
+            )
+                .into_response(),
+        }
+    }
+}
+
+impl FromRequestParts<App> for Identity {
+    type Rejection = AuthError;
+
+    async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self, Self::Rejection> {
+        if let Some(id) = parts.extensions.get::<Identity>() {
+            return Ok(id.clone());
+        }
+        let id = Identity::from_headers(app, &parts.headers).await?;
+        parts.extensions.insert(id.clone());
+        Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(perms: &[&str]) -> User {
+        User {
+            id: ObjectId::new(),
+            username: "u".into(),
+            password: String::new(),
+            email: String::new(),
+            first_name: String::new(),
+            last_name: String::new(),
+            is_staff: false,
+            is_superuser: false,
+            is_active: true,
+            last_login: None,
+            date_joined: None,
+            permissions: perms.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn permissions() {
+        let u = user(&["core.add_repo", "auth.*"]);
+        assert!(u.has_perm("core.add_repo"));
+        assert!(!u.has_perm("core.delete_repo"));
+        assert!(u.has_perm("auth.change_user"));
+        assert!(u.has_module_perms("core"));
+        assert!(!u.has_module_perms("framework"));
+        let mut s = user(&[]);
+        s.is_superuser = true;
+        assert!(s.has_perm("anything.at_all"));
+        s.is_active = false;
+        assert!(!s.has_perm("anything.at_all"));
+    }
+
+    #[test]
+    fn token_hash_is_stable_hex() {
+        assert_eq!(hash_key("abc").len(), 64);
+        assert_eq!(hash_key("abc"), hash_key("abc"));
+    }
+}

@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block content %}
+{% if object_tools %}<div class="object-tools">{% for t in object_tools %}<a href="{{ t.url }}">{{ t.label }}</a>{% endfor %}</div>{% endif %}
+{% if errors %}<p class="errornote">Please correct the error{{ errors|length|pluralize }} below.</p>{% endif %}
+{% for e in non_field_errors %}<p class="errornote">{{ e }}</p>{% endfor %}
+<form method="post" novalidate>
+  <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
+  <fieldset class="module">
+  {% for f in fields %}
+    <div class="form-row {{ 'errors' if f.errors }}">
+      {% for e in f.errors %}<p class="error">{{ e }}</p>{% endfor %}
+      <label for="id_{{ f.name }}" class="{{ 'required' if f.required }}">{{ f.label }}:</label>
+      {% if f.readonly %}
+        <div class="readonly">{% if f.link %}<a href="{{ f.link }}">{{ f.display }}</a>{% else %}{{ f.display }}{% endif %}</div>
+      {% elif f.widget == "checkbox" %}
+        <input type="checkbox" name="{{ f.name }}" id="id_{{ f.name }}" {{ 'checked' if f.checked }}>
+      {% elif f.widget == "select" %}
+        <select name="{{ f.name }}" id="id_{{ f.name }}">
+          {% for o in f.options %}<option value="{{ o.value }}" {{ 'selected' if o.selected }}>{{ o.label }}</option>{% endfor %}
+        </select>
+      {% elif f.widget == "textarea" %}
+        <textarea name="{{ f.name }}" id="id_{{ f.name }}" rows="{{ f.rows }}" class="{{ 'mono' if f.mono }}">{{ f.value }}</textarea>
+      {% else %}
+        <input type="{{ f.widget }}" name="{{ f.name }}" id="id_{{ f.name }}" value="{{ f.value }}" {% if f.maxlength %}maxlength="{{ f.maxlength }}"{% endif %} {% if f.step %}step="{{ f.step }}"{% endif %} autocomplete="off">
+      {% endif %}
+      {% if f.help %}<div class="help">{{ f.help }}</div>{% endif %}
+    </div>
+  {% endfor %}
+  </fieldset>
+  {% if can_save %}
+  <div class="submit-row">
+    <input type="submit" value="Save" class="default" name="_save">
+    {% if show_save_and_add %}<input type="submit" value="Save and add another" name="_addanother">{% endif %}
+    <input type="submit" value="Save and continue editing" name="_continue">
+    {% if delete_url %}<a href="{{ delete_url }}" class="deletelink">Delete</a>{% endif %}
+  </div>
+  {% endif %}
+</form>
+{% endblock %}

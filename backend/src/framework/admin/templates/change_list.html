@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="object-tools">{% if add_url %}<a href="{{ add_url }}" class="addlink">Add {{ verbose_name }}</a>{% endif %}</div>
+<div class="changelist {% if filters %}filtered{% endif %}">
+  <div class="results-area">
+    {% if search_enabled %}
+    <form method="get" class="search">
+      <input type="text" name="q" value="{{ q }}" placeholder="Search" autofocus>
+      {% for k, v in keep_params %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+      <input type="submit" value="Search">
+      {% if q %}<span class="small">{{ count }} result{{ count|pluralize }} (<a href="{{ reset_search_url }}">{{ total }} total</a>)</span>{% endif %}
+    </form>
+    {% endif %}
+    <form method="post">
+      <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
+      {% if can_delete %}
+      <div class="actions">
+        <label>Action: <select name="action"><option value="">---------</option><option value="delete_selected">Delete selected {{ verbose_name_plural }}</option></select></label>
+        <button type="submit" name="index" value="0">Go</button>
+        <span class="small">{{ rows|length }} of {{ count }} selected on this page when checked</span>
+      </div>
+      {% endif %}
+      <table id="result_list">
+        <thead><tr>
+          {% if can_delete %}<th class="action-checkbox"><input type="checkbox" id="toggle" onclick="for (const c of document.querySelectorAll('.action-select')) c.checked = this.checked"></th>{% endif %}
+          {% for c in columns %}<th>{% if c.sort_url %}<a href="{{ c.sort_url }}">{{ c.label }}{% if c.sorted == "asc" %} ▲{% elif c.sorted == "desc" %} ▼{% endif %}</a>{% else %}{{ c.label }}{% endif %}</th>{% endfor %}
+        </tr></thead>
+        <tbody>
+        {% for r in rows %}
+          <tr>
+            {% if can_delete %}<td class="action-checkbox"><input type="checkbox" name="_selected_action" value="{{ r.id }}" class="action-select"></td>{% endif %}
+            {% for cell in r.cells %}
+              {% if loop.first %}<th><a href="{{ r.url }}">{{ cell.text }}</a></th>
+              {% elif cell.bool is not none %}<td><span class="bool {{ 'yes' if cell.bool else 'no' }}">{{ 'Yes' if cell.bool else 'No' }}</span></td>
+              {% else %}<td title="{{ cell.title }}">{{ cell.text }}</td>{% endif %}
+            {% endfor %}
+          </tr>
+        {% else %}
+          <tr><td colspan="{{ columns|length + 1 }}">No {{ verbose_name_plural }} found.</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </form>
+    <p class="paginator">
+      {% for p in pages %}{% if p.current %}<span class="this-page">{{ p.label }}</span>{% elif p.url %}<a href="{{ p.url }}">{{ p.label }}</a>{% else %}…{% endif %} {% endfor %}
+      {{ count }} {{ verbose_name if count == 1 else verbose_name_plural }}
+    </p>
+  </div>
+  {% if filters %}
+  <aside id="changelist-filter">
+    <h2>Filter</h2>
+    {% for f in filters %}
+      <h3>By {{ f.title }}</h3>
+      <ul>{% for c in f.choices %}<li class="{{ 'selected' if c.selected }}"><a href="{{ c.url }}">{{ c.label }}</a></li>{% endfor %}</ul>
+    {% endfor %}
+  </aside>
+  {% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="module notice">
+  <p>{{ text }}</p>
+  {% if secret %}<pre class="secret">{{ secret }}</pre><p class="help">Copy it now: only a hash is stored and it will not be shown again.</p>{% endif %}
+  {% for l in links %}<p><a href="{{ l.url }}">{{ l.label }}</a></p>{% endfor %}
+</div>
+{% endblock %}

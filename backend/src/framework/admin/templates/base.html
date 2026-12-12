@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>{% block title %}{{ title }} | {{ site_title }}{% endblock %}</title>
+<link rel="stylesheet" href="/admin/static/admin.css">
+</head>
+<body class="{% block bodyclass %}{% endblock %}">
+<header id="header">
+  <div class="branding"><a href="/admin/">{{ site_header }}</a></div>
+  {% if user %}
+  <div class="user-tools">
+    Welcome, <strong>{{ user.username }}</strong>.
+    <a href="/admin/">Home</a> /
+    {% if user.is_staff %}<a href="/admin/tasks/">Tasks</a> / <a href="/api/core/">API</a> / {% endif %}
+    <a href="/admin/password_change/">Change password</a> /
+    <form method="post" action="/admin/logout/" class="inline">
+      <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
+      <button type="submit" class="link">Log out</button>
+    </form>
+  </div>
+  {% endif %}
+</header>
+{% if breadcrumbs %}
+<nav class="breadcrumbs">
+  <a href="/admin/">Home</a>{% for b in breadcrumbs %} &rsaquo; {% if b.url %}<a href="{{ b.url }}">{{ b.label }}</a>{% else %}{{ b.label }}{% endif %}{% endfor %}
+</nav>
+{% endif %}
+<main id="content">
+  {% for m in messages %}<div class="message {{ m.level }}">{{ m.text }}</div>{% endfor %}
+  {% if heading %}<h1>{{ heading }}</h1>{% endif %}
+  {% block content %}{% endblock %}
+</main>
+<footer id="footer">Chitragupta {{ version }}</footer>
+</body>
+</html>

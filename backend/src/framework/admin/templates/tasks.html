@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="dashboard">
+<div class="apps">
+<p>{{ pending }} message{{ pending|pluralize }} waiting in the {% if memory %}in-process {% endif %}queue. Records are kept {{ ttl }}.</p>
+<table id="result_list">
+  <thead><tr><th>Task</th><th>State</th><th>Arguments</th><th>Queued</th><th>Runtime</th><th>Worker</th></tr></thead>
+  <tbody>
+  {% for t in records %}
+    <tr>
+      <th><a href="/admin/tasks/{{ t.id }}/">{{ t.task }}</a></th>
+      <td><span class="state {{ t.state|lower }}">{{ t.state }}</span></td>
+      <td class="mono small">{{ t.kwargs|tojson }}</td>
+      <td>{{ t.enqueued_at }}</td>
+      <td>{% if t.runtime is not none %}{{ t.runtime }}s{% else %}-{% endif %}</td>
+      <td>{{ t.worker or '-' }}</td>
+    </tr>
+  {% else %}
+    <tr><td colspan="6">No tasks recorded.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+<p class="paginator">{% if prev_url %}<a href="{{ prev_url }}">&lsaquo; Newer</a>{% endif %} {% if next_url %}<a href="{{ next_url }}">Older &rsaquo;</a>{% endif %} {{ total }} task{{ total|pluralize }}</p>
+</div>
+<aside class="side">
+{% if can_run %}
+<div class="module">
+  <h2>Run a task</h2>
+  {% if error %}<p class="errornote">{{ error }}</p>{% endif %}
+  <form method="post">
+    <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
+    <div class="form-row"><label for="id_task">Task:</label>
+      <select name="task" id="id_task">{% for t in tasks %}<option value="{{ t.name }}" {{ 'selected' if t.name == selected }}>{{ t.name }}</option>{% endfor %}</select></div>
+    <div class="form-row"><label for="id_kwargs">Keyword arguments (JSON):</label>
+      <textarea name="kwargs" id="id_kwargs" rows="4" class="mono">{{ kwargs }}</textarea></div>
+    <div class="submit-row"><input type="submit" value="Queue task" class="default"></div>
+  </form>
+  <dl class="small">
+  {% for t in tasks %}<dt>{{ t.name }}({% for p in t.params %}{{ p.name }}{% if p.default is not none %}={{ p.default|tojson }}{% endif %}{% if not loop.last %}, {% endif %}{% endfor %})</dt><dd>{{ t.description }}</dd>{% endfor %}
+  </dl>
+</div>
+{% endif %}
+</aside>
+</div>
+{% endblock %}

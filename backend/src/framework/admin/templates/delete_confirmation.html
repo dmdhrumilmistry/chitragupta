@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block content %}
+{% if protected %}
+  <p class="errornote">{{ protected }}</p>
+{% else %}
+<p>Are you sure you want to delete the {{ verbose_name }} {% for o in objects %}"{{ o }}"{% if not loop.last %}, {% endif %}{% endfor %}? All of the following related items will be deleted:</p>
+<h2>Summary</h2>
+<ul>
+  <li>{{ verbose_name_plural|capitalize }}: {{ objects|length }}</li>
+  {% for r in related %}<li>{{ r.0|capitalize }}: {{ r.1 }}</li>{% endfor %}
+</ul>
+<form method="post" action="{{ action_url }}">
+  <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
+  {% for id in ids %}<input type="hidden" name="_selected_action" value="{{ id }}">{% endfor %}
+  {% if bulk %}<input type="hidden" name="action" value="delete_selected">{% endif %}
+  <input type="hidden" name="post" value="yes">
+  <input type="submit" value="Yes, I'm sure" class="danger">
+  <a href="{{ cancel_url }}" class="button cancel-link">No, take me back</a>
+</form>
+{% endif %}
+{% endblock %}
