@@ -1,21 +1,28 @@
-FROM cgr.dev/chainguard/wolfi-base:latest
-RUN apk add curl build-base posix-libc-utils trufflehog git gcc
+# syntax=docker/dockerfile:1
 
-WORKDIR /home/root
+# ---- build ----
+FROM rust:1-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked --bin chitragupta \
+    && cp target/release/chitragupta /usr/local/bin/chitragupta
 
-ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
-
-RUN mkdir -p .cache/uv
-RUN curl -LsSf https://astral.sh/uv/install.sh > install.sh && sh install.sh && rm install.sh
-ENV PATH="/home/root/.cargo/bin:/home/root/app/.venv/bin:/root/.local/bin:$PATH"
-
-RUN uv python install 3.12 
-RUN uv venv
-RUN --mount=type=cache,target=/root/.cache/uv \
-    --mount=type=bind,source=uv.lock,target=uv.lock \
-    --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
-    CC=gcc uv sync --frozen --no-install-project --no-dev
-
-COPY . .
-
-CMD ["uv", "run", "gunicorn", "-k", "uvicorn.workers.UvicornWorker", "chitragupta.asgi:application", "--workers", "4", "--bind", "0.0.0.0:8000"]
+# ---- runtime ----
+FROM debian:bookworm-slim
+# git: Kubera reads repository history with it. ca-certificates: TLS to
+# GitHub and to the APIs that verify found secrets.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git ca-certificates tini \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 chitragupta
+COPY --from=build /usr/local/bin/chitragupta /usr/local/bin/chitragupta
+USER chitragupta
+WORKDIR /home/chitragupta
+ENV BIND=0.0.0.0:8000 \
+    LOG_FORMAT=json
+EXPOSE 8000
+ENTRYPOINT ["/usr/bin/tini", "--", "chitragupta"]
+CMD ["serve"]

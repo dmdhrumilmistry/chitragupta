@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block content %}
+<table class="detail">
+  <tr><th>Id</th><td class="mono">{{ t.id }}</td></tr>
+  <tr><th>Task</th><td>{{ t.task }}</td></tr>
+  <tr><th>State</th><td><span class="state {{ t.state|lower }}">{{ t.state }}</span></td></tr>
+  <tr><th>Arguments</th><td><pre>{{ t.kwargs|tojson(indent=2) }}</pre></td></tr>
+  <tr><th>Queued</th><td>{{ t.enqueued_at }}</td></tr>
+  <tr><th>Started</th><td>{{ t.started_at or '-' }}</td></tr>
+  <tr><th>Finished</th><td>{{ t.finished_at or '-' }}</td></tr>
+  <tr><th>Worker</th><td>{{ t.worker or '-' }}</td></tr>
+  {% if t.result is not none %}<tr><th>Result</th><td><pre>{{ t.result|tojson(indent=2) }}</pre></td></tr>{% endif %}
+  {% if t.error %}<tr><th>Error</th><td><pre class="error">{{ t.error }}</pre></td></tr>{% endif %}
+</table>
+{% endblock %}

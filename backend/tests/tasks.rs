@@ -1,0 +1,412 @@
+//! Background tasks: Kubera scans of a real git repository, GitHub sync and
+//! Dependabot import against a mock GitHub, and the worker.
+
+mod common;
+
+use std::time::Duration;
+
+use chitragupta::core::models::{ASSET, REPO, REPO_OWNER, SECRET_SCAN_RESULT, VULNERABILITY};
+use chitragupta::framework::tasks::{TaskState, worker};
+use common::*;
+use mongodb::bson::{Document, doc, oid::ObjectId};
+use serde_json::{Value, json};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn kw(v: Value) -> serde_json::Map<String, Value> {
+    v.as_object().unwrap().clone()
+}
+
+async fn run(t: &TestApp, task: &str, args: Value) -> Value {
+    let bound = t.app.tasks.bind(task, &[], &kw(args)).unwrap();
+    worker::run_now(&t.app, task, bound).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scan_repo_finds_secrets_incrementally() {
+    let t = TestApp::new("scan").await;
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path();
+    git(repo_dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+    git(repo_dir, &["add", "."]);
+    git(repo_dir, &["commit", "-q", "-m", "init"]);
+    let token = sample_github_token();
+    std::fs::write(
+        repo_dir.join("deploy.sh"),
+        format!("#!/bin/sh\nexport GITHUB_TOKEN={token}\n"),
+    )
+    .unwrap();
+    git(repo_dir, &["add", "."]);
+    git(repo_dir, &["commit", "-q", "-m", "deploy script"]);
+    let leak_commit = git(repo_dir, &["rev-parse", "HEAD"]);
+
+    let owner = t
+        .app
+        .objects(REPO_OWNER)
+        .unwrap()
+        .create(doc! {"name": "acme", "platform": "local", "is_organization": true})
+        .await
+        .unwrap();
+    // A local path stands in for the clone URL (no network in tests).
+    let repo = t
+        .app
+        .objects(REPO)
+        .unwrap()
+        .create(doc! {"https_url": repo_dir.to_str().unwrap(), "ssh_url": "x", "owner_id": owner.get_object_id("_id").unwrap(),
+                      "name": "api", "default_branch": "main"})
+        .await
+        .unwrap();
+    let repo_id = repo.get_object_id("_id").unwrap();
+    let pk = repo_id.to_hex();
+
+    let out = run(&t, "scan_repo", json!({"repo_pk": pk})).await;
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(out["commits_scanned"], 2);
+    assert_eq!(out["findings"], 1, "{out}");
+    assert_eq!(out["created"], 1);
+
+    let results = t.app.objects(SECRET_SCAN_RESULT).unwrap();
+    let r: Document = results
+        .find_one(doc! {"repo_id": repo_id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.get_str("file_path").unwrap(), "deploy.sh");
+    assert_eq!(r.get_i64("file_line").unwrap(), 2);
+    assert_eq!(r.get_str("secret_value").unwrap(), token);
+    assert_eq!(r.get_str("commit_sha").unwrap(), leak_commit);
+    assert_eq!(r.get_str("committer_email").unwrap(), "test@example.com");
+    assert!(r.get_datetime("commit_datetime").is_ok());
+    assert!(!r.get_bool("is_verified").unwrap());
+    assert!(r.get_str("secret_type").unwrap().contains("github"), "{r}");
+    assert!(!r.get_str("fingerprint").unwrap().is_empty());
+    // The stored scan details never hold the raw secret.
+    let info = r.get_document("additional_info").unwrap().to_string();
+    assert!(!info.contains(&token), "{info}");
+
+    let saved = t
+        .app
+        .objects(REPO)
+        .unwrap()
+        .get(repo_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.get_str("latest_commit_sha").unwrap(), leak_commit);
+    assert!(saved.get_datetime("last_scanned_at").is_ok());
+    assert_eq!(saved.get_array("scanned_refs").unwrap().len(), 1);
+
+    // Nothing new: nothing scanned.
+    let out = run(&t, "scan_repo", json!({"repo_pk": pk})).await;
+    assert_eq!(out["commits_scanned"], 0, "{out}");
+    assert_eq!(out["findings"], 0);
+
+    // A new commit is scanned alone; the old finding is not duplicated.
+    std::fs::write(repo_dir.join("notes.txt"), "nothing to see\n").unwrap();
+    git(repo_dir, &["add", "."]);
+    git(repo_dir, &["commit", "-q", "-m", "notes"]);
+    let out = run(&t, "scan_repo", json!({"repo_pk": pk})).await;
+    assert_eq!(out["commits_scanned"], 1, "{out}");
+    assert_eq!(results.count(doc! {}).await.unwrap(), 1);
+    let saved = t
+        .app
+        .objects(REPO)
+        .unwrap()
+        .get(repo_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.get_str("previous_commit_sha").unwrap(), leak_commit);
+
+    // only_verified keeps live secrets only (verification is off in tests).
+    t.app
+        .objects(REPO)
+        .unwrap()
+        .collection()
+        .update_one(
+            doc! {"_id": repo_id},
+            doc! {"$unset": {"scanned_refs": "", "latest_commit_sha": ""}},
+        )
+        .await
+        .unwrap();
+    let out = run(
+        &t,
+        "scan_repo",
+        json!({"repo_pk": pk, "only_verified": true}),
+    )
+    .await;
+    assert_eq!(out["commits_scanned"], 3, "{out}");
+    assert_eq!(out["findings"], 0);
+
+    let out = run(
+        &t,
+        "scan_repo",
+        json!({"repo_pk": ObjectId::new().to_hex()}),
+    )
+    .await;
+    assert_eq!(out, json!({"ok": false, "reason": "repo_not_found"}));
+    t.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_repos_scan_only_after_their_last_commit() {
+    let t = TestApp::new("legacy").await;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    git(d, &["init", "-q", "-b", "main"]);
+    std::fs::write(d.join(".env"), format!("TOKEN={}\n", sample_github_token())).unwrap();
+    git(d, &["add", "."]);
+    git(
+        d,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "old leak, already reported by the Python version",
+        ],
+    );
+    let old = git(d, &["rev-parse", "HEAD"]);
+    std::fs::write(d.join("a.txt"), "a\n").unwrap();
+    git(d, &["add", "."]);
+    git(d, &["commit", "-q", "-m", "new"]);
+    let repo = t
+        .app
+        .objects(REPO)
+        .unwrap()
+        .collection()
+        .insert_one(
+            doc! {"https_url": d.to_str().unwrap(), "ssh_url": "y", "owner_id": ObjectId::new(),
+            "name": "legacy", "latest_commit_sha": &old, "platform": "github", "is_private": false},
+        )
+        .await
+        .unwrap();
+    let pk = repo.inserted_id.as_object_id().unwrap().to_hex();
+    let out = run(&t, "scan_repo", json!({"repo_pk": pk})).await;
+    assert_eq!(out["commits_scanned"], 1, "{out}");
+    assert_eq!(out["findings"], 0);
+    t.finish().await;
+}
+
+async fn mock_github() -> MockServer {
+    let server = MockServer::start().await;
+    let repo = |name: &str, private: bool| {
+        json!({"name": name, "full_name": format!("acme/{name}"), "clone_url": format!("https://github.com/acme/{name}.git"),
+               "ssh_url": format!("git@github.com:acme/{name}.git"), "fork": false, "private": private, "size": 42,
+               "default_branch": "main"})
+    };
+    Mock::given(method("GET"))
+        .and(path("/orgs/acme/repos"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([repo("api", true), repo("web", false)])),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/orgs/acme/members"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!([{"login": "alice"}, {"login": "bob"}])),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/api/dependabot/alerts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"number": 1, "state": "open",
+             "dependency": {"package": {"ecosystem": "pip", "name": "django"}, "manifest_path": "requirements.txt"},
+             "security_advisory": {"ghsa_id": "GHSA-aaaa-bbbb-cccc", "cve_id": "CVE-2024-0001", "summary": "SQL injection",
+                                   "description": "d", "severity": "high", "identifiers": [], "references": [],
+                                   "cvss": {"score": 8.1, "vector_string": "CVSS:3.1/AV:N"}, "cwes": []},
+             "security_vulnerability": {"package": {"name": "django"}, "vulnerable_version_range": "< 4.2.1",
+                                        "first_patched_version": {"identifier": "4.2.1"}}},
+            {"number": 2, "state": "fixed",
+             "dependency": {"package": {"ecosystem": "npm", "name": "lodash"}, "manifest_path": "package-lock.json"},
+             "security_advisory": {"ghsa_id": "GHSA-dddd-eeee-ffff", "summary": "Prototype pollution", "severity": "low"},
+             "security_vulnerability": {"package": {"name": "lodash"}, "vulnerable_version_range": "< 4.17.21"}}
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/web/dependabot/alerts"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(
+            json!({"message": "Dependabot alerts are disabled for this repository."}),
+        ))
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn github_sync_and_dependabot_import() {
+    let gh = mock_github().await;
+    let uri = gh.uri();
+    let t = TestApp::with(
+        "github",
+        |s| {
+            s.github.api_url = uri;
+            s.github.token = Some("test-token".into());
+        },
+        |_| {},
+    )
+    .await;
+    let owners = t.app.objects(REPO_OWNER).unwrap();
+    let (org, _) = owners
+        .get_or_create(doc! {"name": "acme"}, doc! {"is_organization": true})
+        .await
+        .unwrap();
+    let org_pk = org.get_object_id("_id").unwrap().to_hex();
+    // Creating the owner queued the repository fetch.
+    let (recent, _) = t.app.queue.recent(0, 5).await.unwrap();
+    assert_eq!(recent[0].task, "fetch_owner_repos_task");
+
+    let out = run(&t, "fetch_owner_repos_task", json!({"instance_pk": org_pk})).await;
+    assert_eq!(out["created"], 2, "{out}");
+    let repos = t.app.objects(REPO).unwrap();
+    let api = repos.find_one(doc! {"name": "api"}).await.unwrap().unwrap();
+    assert!(api.get_bool("is_private").unwrap());
+    assert_eq!(api.get_i64("size_in_kb").unwrap(), 42);
+    assert_eq!(api.get_str("default_branch").unwrap(), "main");
+    assert_eq!(
+        t.app.objects(ASSET).unwrap().count(doc! {}).await.unwrap(),
+        2
+    );
+    // Syncing again updates in place.
+    let out = run(&t, "fetch_owner_repos_task", json!({"instance_pk": org_pk})).await;
+    assert_eq!(out["created"], 0);
+    assert_eq!(out["updated"], 2);
+
+    let out = run(&t, "sync_github_org_users", json!({})).await;
+    assert_eq!(out["created"], 2, "{out}");
+    assert_eq!(
+        owners.count(doc! {"is_organization": false}).await.unwrap(),
+        2
+    );
+
+    let out = run(&t, "sync_dependabot_alerts", json!({})).await;
+    assert_eq!(out["total_repos_triggered"], 2, "{out}");
+
+    let asset = t
+        .app
+        .objects(ASSET)
+        .unwrap()
+        .find_one(doc! {"repo_id": api.get_object_id("_id").unwrap()})
+        .await
+        .unwrap()
+        .unwrap();
+    let asset_pk = asset.get_object_id("_id").unwrap().to_hex();
+    let out = run(
+        &t,
+        "fetch_dependabot_alerts",
+        json!({"asset_pk": &asset_pk}),
+    )
+    .await;
+    assert_eq!(out["created_vulns_count"], 2, "{out}");
+    let vulns = t.app.objects(VULNERABILITY).unwrap();
+    let v = vulns
+        .find_one(doc! {"external_id": "github:acme/api@GHSA-aaaa-bbbb-cccc"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(v.get_str("severity").unwrap(), "high");
+    assert_eq!(v.get_str("state").unwrap(), "open");
+    assert_eq!(v.get_f64("cvss_score").unwrap(), 8.1);
+    assert_eq!(v.get_str("fixed_version").unwrap(), "4.2.1");
+    let fixed = vulns
+        .find_one(doc! {"ghsa_id": "GHSA-dddd-eeee-ffff"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fixed.get_str("state").unwrap(), "fixed");
+
+    // A person's triage survives the next import.
+    vulns
+        .update(
+            v.get_object_id("_id").unwrap(),
+            doc! {"state": "accepted_risk"},
+        )
+        .await
+        .unwrap();
+    let out = run(
+        &t,
+        "fetch_dependabot_alerts",
+        json!({"asset_pk": &asset_pk}),
+    )
+    .await;
+    assert_eq!(out["existing_vulns_count"], 2, "{out}");
+    let v = vulns
+        .get(v.get_object_id("_id").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(v.get_str("state").unwrap(), "accepted_risk");
+
+    // Dependabot disabled: reported, not an error.
+    let web = repos.find_one(doc! {"name": "web"}).await.unwrap().unwrap();
+    let web_asset = t
+        .app
+        .objects(ASSET)
+        .unwrap()
+        .find_one(doc! {"repo_id": web.get_object_id("_id").unwrap()})
+        .await
+        .unwrap()
+        .unwrap();
+    let out = run(
+        &t,
+        "fetch_dependabot_alerts",
+        json!({"asset_pk": web_asset.get_object_id("_id").unwrap().to_hex()}),
+    )
+    .await;
+    assert_eq!(out["reason"], "alerts_unavailable", "{out}");
+    t.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_runs_queued_tasks() {
+    let t = TestApp::new("worker").await;
+    let owner = t
+        .app
+        .objects(REPO_OWNER)
+        .unwrap()
+        .create(doc! {"name": "solo", "platform": "local"})
+        .await
+        .unwrap();
+    let id = t
+        .app
+        .delay(
+            "fetch_owner_repos_task",
+            json!({"instance_pk": owner.get_object_id("_id").unwrap().to_hex()}),
+        )
+        .await
+        .unwrap();
+    let missing = t
+        .app
+        .delay("scan_repo", json!({"repo_pk": "nope"}))
+        .await
+        .unwrap();
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let app = t.app.clone();
+    let w = tokio::spawn(async move {
+        worker::run(app, "test".into(), async {
+            let _ = rx.await;
+        })
+        .await
+    });
+    let mut done = false;
+    for _ in 0..100 {
+        let a = t.app.queue.record(&id).await.unwrap().unwrap();
+        let b = t.app.queue.record(&missing).await.unwrap().unwrap();
+        if a.state == TaskState::Success && b.state == TaskState::Success {
+            assert_eq!(a.result.unwrap()["reason"], "not_github");
+            assert_eq!(b.result.unwrap()["reason"], "repo_not_found");
+            done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(done, "the worker did not run the tasks");
+    tx.send(()).unwrap();
+    w.await.unwrap().unwrap();
+    t.finish().await;
+}

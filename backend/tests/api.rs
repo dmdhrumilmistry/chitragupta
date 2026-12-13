@@ -1,0 +1,517 @@
+//! REST API and admin: permissions, CRUD, filters, redaction, trigger-task.
+
+mod common;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use chitragupta::core::models::{REPO, REPO_OWNER, SECRET_SCAN_RESULT};
+use common::*;
+use mongodb::bson::doc;
+use serde_json::json;
+
+#[tokio::test]
+async fn trigger_task_permissions_and_validation() {
+    let t = TestApp::new("trigger").await;
+    t.user("admin", "correct horse battery", true).await;
+    t.user("bob", "correct horse battery", false).await;
+    let admin = basic("admin", "correct horse battery");
+    let bob = basic("bob", "correct horse battery");
+    let body = json!({"task_name": "sync_user_repos"});
+
+    let (s, v) = t
+        .json(send_json("POST", "/api/core/trigger-task/", None, &body))
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(v["detail"], "Authentication credentials were not provided.");
+
+    let (s, _) = t
+        .json(send_json(
+            "POST",
+            "/api/core/trigger-task/",
+            Some(&bob),
+            &body,
+        ))
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    let (s, _) = t
+        .json(send_json(
+            "POST",
+            "/api/core/trigger-task/",
+            Some(&basic("admin", "wrong")),
+            &body,
+        ))
+        .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let (s, v) = t
+        .json(send_json(
+            "POST",
+            "/api/core/trigger-task/",
+            Some(&admin),
+            &body,
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["status"], "Task triggered successfully");
+    let id = v["task_id"].as_str().unwrap().to_string();
+    assert_eq!(t.app.queue.pending().await.unwrap(), 1);
+
+    let (s, v) = t
+        .json(get(&format!("/api/core/tasks/{id}/"), Some(&admin)))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["task"], "sync_user_repos");
+    assert_eq!(v["state"], "PENDING");
+
+    // The old Celery task name still works.
+    let (s, _) = t
+        .json(send_json(
+            "POST",
+            "/api/core/trigger-task/",
+            Some(&admin),
+            &json!({"task_name": "trigger_trufflehog_scan_for_all_repos", "kwargs": {"only_verified": true}}),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, v) = t
+        .json(send_json(
+            "POST",
+            "/api/core/trigger-task/",
+            Some(&admin),
+            &json!({"task_name": "rm_rf"}),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"], "Task 'rm_rf' is not allowed or does not exist.");
+
+    let (s, v) = t
+        .json(send_json(
+            "POST",
+            "/api/core/trigger-task/",
+            Some(&admin),
+            &json!({"task_name": "scan_repo", "kwargs": {"nope": 1}}),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("nope"), "{v}");
+
+    let (s, v) = t
+        .json(send_json(
+            "POST",
+            "/api/core/trigger-task/",
+            Some(&admin),
+            &json!({}),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(v["task_name"][0], "This field is required.");
+
+    // Positional arguments, from a form.
+    let req = Request::post("/api/core/trigger-task/")
+        .header(header::HOST, "localhost")
+        .header(header::AUTHORIZATION, &admin)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from("task_name=scan_repo&args=%5B%22abc%22%5D"))
+        .unwrap();
+    let (s, v) = t.json(req).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    t.finish().await;
+}
+
+#[tokio::test]
+async fn crud_filters_and_signals() {
+    let t = TestApp::new("crud").await;
+    t.user("admin", "correct horse battery", true).await;
+    let admin = basic("admin", "correct horse battery");
+
+    let (s, v) = t
+        .json(send_json(
+            "POST",
+            "/api/core/repo-owners/",
+            Some(&admin),
+            &json!({"name": "acme", "is_organization": true}),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["platform"], "github");
+    let owner_id = v["id"].as_str().unwrap().to_string();
+    // post_save: the owner's repositories are fetched in the background.
+    let (recent, _) = t.app.queue.recent(0, 10).await.unwrap();
+    assert_eq!(recent[0].task, "fetch_owner_repos_task");
+    assert_eq!(recent[0].kwargs["instance_pk"], owner_id.as_str());
+
+    let (s, v) = t
+        .json(send_json(
+            "POST",
+            "/api/core/repo-owners/",
+            Some(&admin),
+            &json!({"name": "acme"}),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(v["name"][0], "repo owner with this name already exists.");
+
+    let (s, v) = t
+        .json(send_json(
+            "POST",
+            "/api/core/repos/",
+            Some(&admin),
+            &json!({"https_url": "https://github.com/acme/api.git", "ssh_url": "git@github.com:acme/api.git",
+                    "owner": owner_id, "name": "api"}),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["owner"]["name"], "acme", "the owner is expanded: {v}");
+    let repo_id = v["id"].as_str().unwrap().to_string();
+    // post_save: a repository becomes an asset.
+    let (s, v) = t
+        .json(get("/api/core/assets/?repo__name=api", Some(&admin)))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["count"], 1);
+    assert_eq!(v["results"][0]["domain"], "https://github.com/acme/api.git");
+
+    for i in 0..12 {
+        t.app
+            .objects(REPO)
+            .unwrap()
+            .create(doc! {"https_url": format!("https://github.com/acme/r{i}.git"), "ssh_url": format!("git@github.com:acme/r{i}.git"),
+                          "owner_id": mongodb::bson::oid::ObjectId::parse_str(&owner_id).unwrap(), "name": format!("r{i}")})
+            .await
+            .unwrap();
+    }
+    let (_, v) = t
+        .json(get("/api/core/repos/?owner__name=acme", Some(&admin)))
+        .await;
+    assert_eq!(v["count"], 13);
+    assert_eq!(v["results"].as_array().unwrap().len(), 10);
+    assert!(v["next"].as_str().unwrap().contains("page=2"));
+    let (_, v) = t
+        .json(get("/api/core/repos/?search=r1", Some(&admin)))
+        .await;
+    assert_eq!(v["count"], 3, "r1, r10, r11: {v}");
+    let (_, v) = t
+        .json(get("/api/core/repos/?owner__name=nobody", Some(&admin)))
+        .await;
+    assert_eq!(v["count"], 0);
+
+    let (s, v) = t
+        .json(send_json(
+            "PATCH",
+            &format!("/api/core/repos/{repo_id}/"),
+            Some(&admin),
+            &json!({"is_private": true}),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["is_private"], true);
+
+    // Deleting the owner cascades to its repositories and their assets.
+    let (s, _, _) = t
+        .request(
+            Request::delete(format!("/api/core/repo-owners/{owner_id}/"))
+                .header(header::HOST, "localhost")
+                .header(header::AUTHORIZATION, &admin)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(
+        t.app.objects(REPO).unwrap().count(doc! {}).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        t.app
+            .objects("core.asset")
+            .unwrap()
+            .count(doc! {})
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        t.app
+            .objects(REPO_OWNER)
+            .unwrap()
+            .count(doc! {})
+            .await
+            .unwrap(),
+        0
+    );
+    t.finish().await;
+}
+
+#[tokio::test]
+async fn secrets_are_redacted_for_non_superusers() {
+    let t = TestApp::new("redact").await;
+    t.user("admin", "correct horse battery", true).await;
+    t.user("viewer", "correct horse battery", false).await;
+    let secret = sample_github_token();
+    t.app
+        .objects(SECRET_SCAN_RESULT)
+        .unwrap()
+        .create(doc! {"file_path": ".env", "secret_type": "github-token", "secret_value": &secret})
+        .await
+        .unwrap();
+
+    let (s, v) = t.json(get("/api/core/secret-scan-results/", None)).await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "anonymous reads are off by default: {v}"
+    );
+
+    let (s, v) = t
+        .json(get(
+            "/api/core/secret-scan-results/",
+            Some(&basic("viewer", "correct horse battery")),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let shown = v["results"][0]["secret_value"].as_str().unwrap();
+    assert_ne!(shown, secret);
+    assert!(!shown.contains(&secret[8..]), "{shown}");
+
+    let (_, v) = t
+        .json(get(
+            "/api/core/secret-scan-results/",
+            Some(&basic("admin", "correct horse battery")),
+        ))
+        .await;
+    assert_eq!(v["results"][0]["secret_value"], secret.as_str());
+
+    // Writes need model permissions.
+    let (s, _) = t
+        .json(send_json(
+            "POST",
+            "/api/core/repo-owners/",
+            Some(&basic("viewer", "correct horse battery")),
+            &json!({"name": "x"}),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    t.finish().await;
+}
+
+#[tokio::test]
+async fn api_tokens_and_schema() {
+    let t = TestApp::new("tokens").await;
+    let u = t.user("admin", "correct horse battery", true).await;
+    let key = chitragupta::framework::auth::create_token(&t.app, u.id, "ci")
+        .await
+        .unwrap();
+    let (s, v) = t
+        .json(get("/api/core/", Some(&format!("Token {key}"))))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(v["repos"].as_str().unwrap().ends_with("/api/core/repos/"));
+    let (s, _) = t.json(get("/api/core/", Some("Token cg_wrong"))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let (s, v) = t.json(get("/api/core/schema.json", None)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["openapi"], "3.0.3");
+    assert!(v["paths"]["/api/core/trigger-task/"]["post"].is_object());
+    assert!(v["paths"]["/api/core/repos/"]["get"].is_object());
+
+    let (s, _) = t.json(get("/healthz", None)).await;
+    assert_eq!(s, StatusCode::OK);
+    t.finish().await;
+}
+
+fn cookies(headers: &axum::http::HeaderMap) -> Vec<(String, String)> {
+    headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|c| c.split(';').next()?.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+#[tokio::test]
+async fn admin_login_and_changelist() {
+    let t = TestApp::new("admin").await;
+    t.user("admin", "correct horse battery", true).await;
+
+    let (s, h, _) = t.request(get("/admin/", None)).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert!(
+        h[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .starts_with("/admin/login/")
+    );
+
+    let (s, h, body) = t.request(get("/admin/login/", None)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&body).contains("Chitragupta Admin Portal"));
+    let csrf = cookies(&h)
+        .into_iter()
+        .find(|(k, _)| k == "csrftoken")
+        .unwrap()
+        .1;
+
+    let login = |pass: &str, token: &str| {
+        Request::post("/admin/login/")
+            .header(header::HOST, "localhost")
+            .header(header::ORIGIN, "http://localhost")
+            .header(header::COOKIE, format!("csrftoken={csrf}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "csrfmiddlewaretoken={token}&username=admin&password={pass}&next=/admin/core/repo/"
+            )))
+            .unwrap()
+    };
+    let (s, _, _) = t.request(login("correct+horse+battery", "x")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a wrong CSRF token is refused");
+    let (s, _, body) = t.request(login("nope", &csrf)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&body).contains("correct username and password"));
+
+    let (s, h, _) = t.request(login("correct+horse+battery", &csrf)).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert_eq!(h[header::LOCATION], "/admin/core/repo/");
+    let session = cookies(&h)
+        .into_iter()
+        .find(|(k, _)| k == "sessionid")
+        .unwrap()
+        .1;
+    let with_session = |uri: &str| {
+        Request::get(uri)
+            .header(header::HOST, "localhost")
+            .header(
+                header::COOKIE,
+                format!("sessionid={session}; csrftoken={csrf}"),
+            )
+            .body(Body::empty())
+            .unwrap()
+    };
+    for page in [
+        "/admin/",
+        "/admin/core/repo/",
+        "/admin/core/repoowner/add/",
+        "/admin/core/secretscanresult/?is_verified__exact=1",
+        "/admin/core/vulnerability/",
+        "/admin/auth/user/",
+        "/admin/tasks/",
+    ] {
+        let (s, _, body) = t.request(with_session(page)).await;
+        assert_eq!(
+            s,
+            StatusCode::OK,
+            "{page}: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    // Add an owner through the admin form.
+    let req = Request::post("/admin/core/repoowner/add/")
+        .header(header::HOST, "localhost")
+        .header(header::ORIGIN, "http://localhost")
+        .header(
+            header::COOKIE,
+            format!("sessionid={session}; csrftoken={csrf}"),
+        )
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(format!(
+            "csrfmiddlewaretoken={csrf}&name=globex&platform=github"
+        )))
+        .unwrap();
+    let (s, h, body) = t.request(req).await;
+    assert_eq!(
+        s,
+        StatusCode::SEE_OTHER,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(h[header::LOCATION], "/admin/core/repoowner/");
+    assert_eq!(
+        t.app
+            .objects(REPO_OWNER)
+            .unwrap()
+            .count(doc! {"name": "globex"})
+            .await
+            .unwrap(),
+        1
+    );
+    t.finish().await;
+}
+
+#[tokio::test]
+async fn admin_masks_secrets_for_non_superusers() {
+    let t = TestApp::new("admin_secrets").await;
+    let staff = t.user("triager", "correct horse battery", false).await;
+    t.app
+        .db
+        .collection::<mongodb::bson::Document>("auth_user")
+        .update_one(
+            doc! {"_id": staff.id},
+            doc! {"$set": {"is_staff": true, "permissions": ["core.view_secretscanresult", "core.change_secretscanresult"]}},
+        )
+        .await
+        .unwrap();
+    let secret = sample_github_token();
+    let r = t
+        .app
+        .objects(SECRET_SCAN_RESULT)
+        .unwrap()
+        .create(doc! {"file_path": ".env", "secret_type": "github-token", "secret_value": &secret})
+        .await
+        .unwrap();
+    let id = r.get_object_id("_id").unwrap().to_hex();
+
+    let session = chitragupta::framework::auth::session::create(&t.app, staff.id)
+        .await
+        .unwrap();
+    let csrf = "a".repeat(32);
+    let cookie = format!("sessionid={}; csrftoken={csrf}", session.key);
+    let url = format!("/admin/core/secretscanresult/{id}/change/");
+    let (s, _, body) = t
+        .request(
+            Request::get(&url)
+                .header(header::HOST, "localhost")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    let html = String::from_utf8_lossy(&body);
+    assert_eq!(s, StatusCode::OK, "{html}");
+    assert!(
+        !html.contains(&secret[6..]),
+        "the secret leaks into the form"
+    );
+
+    // Saving the form (triage) keeps the secret.
+    let req = Request::post(&url)
+        .header(header::HOST, "localhost")
+        .header(header::ORIGIN, "http://localhost")
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(format!(
+            "csrfmiddlewaretoken={csrf}&file_path=.env&secret_type=github-token&is_false_positive=on"
+        )))
+        .unwrap();
+    let (s, _, body) = t.request(req).await;
+    assert_eq!(
+        s,
+        StatusCode::SEE_OTHER,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let saved = t
+        .app
+        .objects(SECRET_SCAN_RESULT)
+        .unwrap()
+        .get(r.get_object_id("_id").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.get_str("secret_value").unwrap(), secret);
+    assert!(saved.get_bool("is_false_positive").unwrap());
+    t.finish().await;
+}

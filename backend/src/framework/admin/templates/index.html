@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="dashboard">
+<div class="apps">
+{% for app in apps %}
+  <table class="module">
+    <caption>{{ app.name }}</caption>
+    {% for m in app.models %}
+    <tr>
+      <th scope="row">{% if m.list_url %}<a href="{{ m.list_url }}">{{ m.name }}</a>{% else %}{{ m.name }}{% endif %}</th>
+      <td class="count">{{ m.count }}</td>
+      <td>{% if m.add_url %}<a href="{{ m.add_url }}" class="addlink">Add</a>{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+{% else %}
+  <p>You don't have permission to view or edit anything.</p>
+{% endfor %}
+</div>
+<aside class="side">
+  <div class="module">
+    <h2>Task queue</h2>
+    <p>{{ queue.pending }} waiting{% if queue.memory %} (in-process queue){% endif %}.</p>
+    <ul class="tasklist">
+    {% for t in recent_tasks %}
+      <li><a href="/admin/tasks/{{ t.id }}/">{{ t.task }}</a> <span class="state {{ t.state|lower }}">{{ t.state }}</span></li>
+    {% else %}
+      <li>No tasks yet.</li>
+    {% endfor %}
+    </ul>
+    <p><a href="/admin/tasks/">All tasks &rsaquo;</a></p>
+  </div>
+</aside>
+</div>
+{% endblock %}
