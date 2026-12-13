@@ -345,7 +345,7 @@ pub fn secret_scanning_columns(alert: &Value, location: Option<&Value>) -> Resul
                 alert["resolved_at"]
                     .as_str()
                     .and_then(parse_date)
-                    .unwrap_or_else(|| bson::DateTime::now()),
+                    .unwrap_or_else(bson::DateTime::now),
             );
         }
         Some("false_positive") | Some("used_in_tests") => {
