@@ -29,6 +29,8 @@ pub struct AppInner {
     pub queue: TaskQueue,
     pub tasks: TaskRegistry,
     pub templates: minijinja::Environment<'static>,
+    /// Extra admin pages linked from the header and the index: (label, url).
+    pub admin_links: Vec<(&'static str, &'static str)>,
     extensions: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
 }
 
@@ -44,6 +46,9 @@ pub struct AppBuilder {
     pub registry: Registry,
     pub signals: Signals,
     pub tasks: TaskRegistry,
+    /// Templates added to the admin's (name, source); they can extend `base.html`.
+    pub templates: Vec<(&'static str, &'static str)>,
+    pub admin_links: Vec<(&'static str, &'static str)>,
     extensions: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
     /// Use the in-process cache and queue even if Redis URLs are set (tests).
     local_services: bool,
@@ -56,6 +61,8 @@ impl AppBuilder {
             registry: Registry::default(),
             signals: Signals::default(),
             tasks: TaskRegistry::default(),
+            templates: Vec::new(),
+            admin_links: Vec::new(),
             extensions: HashMap::new(),
             local_services: false,
         };
@@ -74,6 +81,16 @@ impl AppBuilder {
 
     pub fn extension<T: Any + Send + Sync>(&mut self, value: T) {
         self.extensions.insert(TypeId::of::<T>(), Arc::new(value));
+    }
+
+    /// Add a template to the admin's environment.
+    pub fn template(&mut self, name: &'static str, source: &'static str) {
+        self.templates.push((name, source));
+    }
+
+    /// Link an extra admin page (for staff) from the header and the index.
+    pub fn admin_link(&mut self, label: &'static str, url: &'static str) {
+        self.admin_links.push((label, url));
     }
 
     pub fn local_services(mut self) -> Self {
@@ -105,7 +122,8 @@ impl AppBuilder {
             _ => TaskQueue::memory(),
         };
         Ok(App(Arc::new(AppInner {
-            templates: super::admin::templates()?,
+            templates: super::admin::templates_with(&self.templates)?,
+            admin_links: self.admin_links,
             settings: self.settings,
             client,
             db,

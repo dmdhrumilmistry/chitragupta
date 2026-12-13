@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="object-tools">{% if add_url %}<a href="{{ add_url }}" class="addlink">Add {{ verbose_name }}</a>{% endif %}</div>
+<div class="object-tools"><a href="{{ export_url }}" class="exportlink">Export CSV</a>{% if add_url %}<a href="{{ add_url }}" class="addlink">Add {{ verbose_name }}</a>{% endif %}</div>
 <div class="changelist {% if filters %}filtered{% endif %}">
   <div class="results-area">
     {% if search_enabled %}

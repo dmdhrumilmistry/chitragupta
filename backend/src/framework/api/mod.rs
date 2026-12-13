@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 
 use super::app::App;
 use super::auth::{AuthError, Identity};
+use super::export;
 use super::orm::clean::{Mode, clean};
 use super::orm::meta::{FieldKind, ModelMeta};
 use super::orm::value::{Input, bson_to_json};
@@ -220,6 +221,96 @@ async fn serialize_depth(
     Ok(out)
 }
 
+/// `?ordering=-created_at,name`, on visible fields only.
+fn ordering(meta: &ModelMeta, params: &[(String, String)]) -> Option<Document> {
+    match last(params, "ordering") {
+        Some(o) if !o.is_empty() => {
+            let fields: Vec<&str> = o
+                .split(',')
+                .map(str::trim)
+                .filter(|f| {
+                    meta.field_named(f.trim_start_matches('-'))
+                        .is_some_and(|f| !f.hidden)
+                })
+                .collect();
+            Some(query::sort_doc(meta, &fields))
+        }
+        _ => None,
+    }
+}
+
+/// `GET {prefix}/{route}/export/?format=csv|json`: every object the list's
+/// filters, search and ordering select (up to [`export::MAX_ROWS`]), with
+/// the list's permissions and redaction.
+pub async fn export(
+    State(app): State<App>,
+    Path(route): Path<String>,
+    identity: Identity,
+    Query(params): Query<Vec<(String, String)>>,
+) -> ApiResult {
+    let meta = meta_for(&app, &route)?;
+    check_permission(&app, &meta, &identity, &Method::GET)?;
+    let format = last(&params, "format").unwrap_or("csv");
+    if format != "csv" && format != "json" {
+        return Err(ApiError::validation(
+            [("format".to_string(), vec!["Use csv or json.".to_string()])].into(),
+        ));
+    }
+    let reveal = identity.is_superuser();
+    let filter = list_filter(&app, &meta, &params).await?;
+    let sort = ordering(&meta, &params).unwrap_or_else(|| {
+        let mut d = Objects::new(app.clone(), meta.clone()).default_sort();
+        d.insert("_id", 1);
+        d
+    });
+    let objects = Objects::new(app.clone(), meta.clone());
+    let mut rows = Vec::new();
+    const BATCH: u64 = 1000;
+    let mut skip = 0;
+    while skip < export::MAX_ROWS {
+        let docs = objects
+            .find(
+                filter.clone(),
+                FindOptions {
+                    sort: Some(sort.clone()),
+                    skip: Some(skip),
+                    limit: Some(BATCH.min(export::MAX_ROWS - skip) as i64),
+                },
+            )
+            .await?;
+        let n = docs.len() as u64;
+        rows.extend(serialize(&app, &meta, &docs, reveal).await?);
+        if n < BATCH {
+            break;
+        }
+        skip += n;
+    }
+    if format == "json" {
+        return Ok(export::attachment(
+            &export::filename(route.as_str(), "json"),
+            "application/json",
+            Value::Array(rows).to_string(),
+        ));
+    }
+    let columns: Vec<&str> = meta
+        .fields
+        .iter()
+        .filter(|f| !f.hidden && !meta.api.exclude.contains(&f.name))
+        .map(|f| f.name)
+        .collect();
+    let mut body = export::csv_line(&columns);
+    for r in &rows {
+        body.push_str(&export::csv_line(
+            columns.iter().map(|c| export::json_text(&r[*c])),
+        ));
+    }
+    Ok(export::attachment(
+        &export::filename(route.as_str(), "csv"),
+        "text/csv; charset=utf-8",
+        body,
+    ))
+}
+
 fn meta_for(app: &App, route: &str) -> ApiResult<Arc<ModelMeta>> {
     app.registry
         .by_route(route)
@@ -369,20 +460,7 @@ pub async fn list(
     if page > pages {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "Invalid page."));
     }
-    let sort = match last(&params, "ordering") {
-        Some(o) if !o.is_empty() => {
-            let fields: Vec<&str> = o
-                .split(',')
-                .map(str::trim)
-                .filter(|f| {
-                    meta.field_named(f.trim_start_matches('-'))
-                        .is_some_and(|f| !f.hidden)
-                })
-                .collect();
-            Some(query::sort_doc(&meta, &fields))
-        }
-        _ => None,
-    };
+    let sort = ordering(&meta, &params);
     let docs = objects
         .find(
             filter,
@@ -569,6 +647,7 @@ pub fn model_routes(prefix: &str) -> axum::Router<App> {
     let item = get(retrieve).put(update).patch(update).delete(destroy);
     axum::Router::new()
         .route(&format!("{prefix}/"), get(root))
+        .route(&format!("{prefix}/{{route}}/export/"), get(export))
         .route(&format!("{prefix}/{{route}}/"), collection.clone())
         .route(&format!("{prefix}/{{route}}"), collection)
         .route(&format!("{prefix}/{{route}}/{{id}}/"), item.clone())

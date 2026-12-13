@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+{% macro bars(items, base_url="", param="", extra="", extra_label="") %}
+<table class="bars">
+  {% for i in items %}
+  <tr>
+    <th scope="row">{% if base_url %}<a href="{{ base_url }}?{{ param }}={{ i.name|urlencode }}">{{ i.name }}</a>{% else %}{{ i.name }}{% endif %}</th>
+    <td class="bar"><span style="width: {{ i.pct }}%" title="{{ i.name }}: {{ i.count }}"></span></td>
+    <td class="num">{{ i.count }}{% if extra and i[extra] %} <span class="flag">{{ i[extra] }} {{ extra_label }}</span>{% endif %}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="3" class="empty">Nothing open.</td></tr>
+  {% endfor %}
+</table>
+{% endmacro %}
+{% macro columns(days, label, max) %}
+<div class="scale">max {{ max }} a day</div>
+<div class="columns" role="img" aria-label="{{ label }} per day over the last {{ trend.days }} days">
+  {% for d in days %}<span class="col" title="{{ d.date }}: {{ d.count }} {{ label }}"><span style="height: {{ d.pct }}%"></span></span>{% endfor %}
+</div>
+<div class="axis"><span>{{ days[0].date }}</span><span>{{ days[-1].date }}</span></div>
+<details><summary>Table</summary>
+<table class="bars">{% for d in days if d.count %}<tr><th scope="row">{{ d.date }}</th><td class="num">{{ d.count }}</td></tr>{% else %}<tr><td class="empty">None.</td></tr>{% endfor %}</table>
+</details>
+{% endmacro %}
+{% block content %}
+<div class="tiles">
+  <a class="tile" href="/admin/core/repo/">
+    <span class="label">Repositories scanned</span>
+    <span class="value">{{ repositories.scanned }}<small> / {{ repositories.total }}</small></span>
+    <span class="note">{{ repositories.never_scanned }} never scanned · {{ repositories.owners }} owner{{ repositories.owners|pluralize }}</span>
+  </a>
+  <a class="tile" href="/admin/core/secretscanresult/?is_rotated=false&amp;is_false_positive=false">
+    <span class="label">Open secrets</span>
+    <span class="value">{{ secrets.open }}</span>
+    <span class="note">{{ secrets.rotated }} rotated · {{ secrets.false_positives }} false positive{{ secrets.false_positives|pluralize }}</span>
+  </a>
+  <a class="tile{% if secrets.live %} alarm{% endif %}" href="/admin/core/secretscanresult/?is_verified=true&amp;is_rotated=false&amp;is_false_positive=false">
+    <span class="label">Live secrets</span>
+    <span class="value">{{ secrets.live }}</span>
+    <span class="note">{% if secrets.live %}<span class="status critical">Needs rotation</span>{% else %}<span class="status good">None confirmed live</span>{% endif %}</span>
+  </a>
+  <a class="tile" href="/admin/core/vulnerability/?state=open">
+    <span class="label">Open vulnerabilities</span>
+    <span class="value">{{ vulnerabilities.open }}</span>
+    <span class="note">{% for s in vulnerabilities.open_by_severity if s.name in ["critical", "high"] %}{{ s.count }} {{ s.name }}{% if not loop.last %} · {% endif %}{% else %}No critical or high{% endfor %}</span>
+  </a>
+</div>
+
+<div class="panels">
+  <section class="module panel">
+    <h2>Open secrets by repository</h2>
+    {{ bars(secrets.top_repositories, extra="live", extra_label="live") }}
+  </section>
+  <section class="module panel">
+    <h2>Open secrets by detector</h2>
+    {{ bars(secrets.top_detectors, "/admin/core/secretscanresult/", "secret_type") }}
+  </section>
+  <section class="module panel">
+    <h2>Open vulnerabilities by severity</h2>
+    {{ bars(vulnerabilities.open_by_severity, "/admin/core/vulnerability/", "severity") }}
+  </section>
+  <section class="module panel">
+    <h2>Open vulnerabilities by repository</h2>
+    {{ bars(vulnerabilities.top_repositories, extra="severe", extra_label="critical/high") }}
+  </section>
+  <section class="module panel">
+    <h2>New secrets, last {{ trend.days }} days</h2>
+    {{ columns(trend.secrets, "secrets", trend.secrets_max) }}
+  </section>
+  <section class="module panel">
+    <h2>New vulnerabilities, last {{ trend.days }} days</h2>
+    {{ columns(trend.vulnerabilities, "vulnerabilities", trend.vulnerabilities_max) }}
+  </section>
+</div>
+<p class="small">Generated {{ generated_label }} · <a href="/api/core/stats/">JSON</a> · Exports: <a href="/api/core/secret-scan-results/export/?format=csv">secrets (CSV)</a>, <a href="/api/core/vulnerabilities/export/?format=csv">vulnerabilities (CSV)</a></p>
+{% endblock %}

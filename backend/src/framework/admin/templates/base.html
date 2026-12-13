@@ -14,7 +14,7 @@
   <div class="user-tools">
     Welcome, <strong>{{ user.username }}</strong>.
     <a href="/admin/">Home</a> /
-    {% if user.is_staff %}<a href="/admin/tasks/">Tasks</a> / <a href="/api/core/">API</a> / {% endif %}
+    {% if user.is_staff %}{% for l in admin_links %}<a href="{{ l.url }}">{{ l.label }}</a> / {% endfor %}<a href="/admin/tasks/">Tasks</a> / <a href="/api/core/">API</a> / {% endif %}
     <a href="/admin/password_change/">Change password</a> /
     <form method="post" action="/admin/logout/" class="inline">
       <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">

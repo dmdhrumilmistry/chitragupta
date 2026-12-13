@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use super::app::App;
 use super::auth::{self, Identity, User, hashers, session};
+use super::export;
 use super::orm::meta::{ActionRequest, FieldKind, ModelMeta};
 use super::orm::value::display_value;
 use super::orm::{FindOptions, Objects, OrmError, query};
@@ -29,6 +30,13 @@ pub const SITE_TITLE: &str = "Chitragupta Login";
 pub const RUN_TASK_PERM: &str = "framework.run_task";
 
 pub fn templates() -> anyhow::Result<minijinja::Environment<'static>> {
+    templates_with(&[])
+}
+
+/// The admin's templates and the apps' own.
+pub fn templates_with(
+    extra: &[(&'static str, &'static str)],
+) -> anyhow::Result<minijinja::Environment<'static>> {
     let mut env = minijinja::Environment::new();
     env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
     for (name, src) in [
@@ -60,6 +68,12 @@ pub fn templates() -> anyhow::Result<minijinja::Environment<'static>> {
     ] {
         env.add_template(name, src)?;
     }
+    for (name, src) in extra {
+        env.add_template(name, src)?;
+    }
+    env.add_filter("urlencode", |s: String| -> String {
+        url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+    });
     env.add_filter("pluralize", |n: minijinja::Value| -> String {
         let n = n
             .len()
@@ -89,6 +103,7 @@ pub fn routes() -> Router<App> {
             get(changelist).post(changelist_action),
         )
         .route("/admin/{app}/{model}/add/", get(add_form).post(add_save))
+        .route("/admin/{app}/{model}/export/", get(changelist_export))
         .route(
             "/admin/{app}/{model}/{id}/change/",
             get(change_form).post(change_save),
@@ -202,6 +217,16 @@ impl Ctx {
             json!({"username": self.user.username, "is_staff": self.user.is_staff}),
         );
         o.insert("csrf_token".into(), json!(self.csrf));
+        o.insert(
+            "admin_links".into(),
+            json!(
+                self.app
+                    .admin_links
+                    .iter()
+                    .map(|(label, url)| json!({"label": label, "url": url}))
+                    .collect::<Vec<_>>()
+            ),
+        );
         let mut res = render(&self.app, template, ctx);
         if self.new_csrf {
             res.headers_mut().append(
@@ -920,6 +945,7 @@ async fn changelist(
                     .then(|| format!("{}add/", list_url(&meta))),
                 "can_delete": ctx.can(&meta, "delete"),
                 "actions": actions,
+                "export_url": format!("{}export/{}", list_url(&meta), qs(&params, &[("p", None)])),
                 "search_enabled": !meta.admin.search_fields.is_empty(),
                 "q": params.iter().find(|(k, _)| k == "q").map(|(_, v)| v.clone()).unwrap_or_default(),
                 "keep_params": keep,
@@ -933,6 +959,75 @@ async fn changelist(
             }),
         )
         .await)
+}
+
+/// The change list as CSV: its columns, filters, search and ordering.
+async fn changelist_export(
+    State(app): State<App>,
+    Path((a, m)): Path<(String, String)>,
+    headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
+) -> AdminResult {
+    let meta = model_or_404(&app, &a, &m)?;
+    let ctx = Ctx::staff(&app, &headers, &list_url(&meta)).await?;
+    if !ctx.can_view(&meta) {
+        return Err(forbidden());
+    }
+    let filter = match changelist_filter(&app, &meta, &params).await {
+        Ok(f) => f,
+        Err(e) => {
+            ctx.message("error", format!("Invalid filter: {e}")).await;
+            return Ok(Redirect::to(&list_url(&meta)).into_response());
+        }
+    };
+    let display: Vec<&str> = if meta.admin.list_display.is_empty() {
+        vec!["id"]
+    } else {
+        meta.admin.list_display.clone()
+    };
+    let objects = Objects::new(app.clone(), meta.clone());
+    let mut sort = params
+        .iter()
+        .find(|(k, _)| k == "o")
+        .map(|(_, o)| query::sort_doc(&meta, &[o.as_str()]))
+        .unwrap_or_else(|| objects.default_sort());
+    sort.insert("_id", 1);
+    let mut body = export::csv_line(display.iter().map(|p| column_label(&app, &meta, p)));
+    const BATCH: u64 = 1000;
+    let mut skip = 0;
+    while skip < export::MAX_ROWS {
+        let docs = objects
+            .find(
+                filter.clone(),
+                FindOptions {
+                    sort: Some(sort.clone()),
+                    skip: Some(skip),
+                    limit: Some(BATCH.min(export::MAX_ROWS - skip) as i64),
+                },
+            )
+            .await
+            .map_err(server_error)?;
+        let cells = resolve_columns(&app, &meta, &docs, &display)
+            .await
+            .map_err(server_error)?;
+        for row in cells {
+            body.push_str(&export::csv_line(row.into_iter().map(|(t, b)| match b {
+                Some(b) => b.to_string(),
+                None if t == "-" => String::new(),
+                None => t,
+            })));
+        }
+        let n = docs.len() as u64;
+        if n < BATCH {
+            break;
+        }
+        skip += n;
+    }
+    Ok(export::attachment(
+        &export::filename(&meta.verbose_name_plural.replace(' ', "-"), "csv"),
+        "text/csv; charset=utf-8",
+        body,
+    ))
 }
 
 fn parse_ids(values: &[&str]) -> Vec<Bson> {

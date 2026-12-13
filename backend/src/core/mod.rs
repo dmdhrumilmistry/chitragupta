@@ -3,6 +3,7 @@
 //! Dependabot import as background tasks; the `/api/core/` endpoints.
 
 pub mod alerts;
+pub mod dashboard;
 pub mod github;
 pub mod models;
 pub mod scanner;
@@ -26,6 +27,8 @@ pub fn install(b: &mut AppBuilder) {
     tasks::register(&mut b.tasks);
     sources::register(&mut b.tasks);
     triage::register(&mut b.tasks);
+    b.template("dashboard.html", include_str!("templates/dashboard.html"));
+    b.admin_link("Security overview", dashboard::URL);
     b.signals
         .connect(Signal::PostSave, models::REPO_OWNER, owner_saved);
     b.signals

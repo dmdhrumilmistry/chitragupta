@@ -673,3 +673,190 @@ async fn admin_triage_actions() {
     assert_eq!(d.get_str("state").unwrap(), "accepted_risk");
     t.finish().await;
 }
+
+#[tokio::test]
+async fn dashboard_stats_and_exports() {
+    let t = TestApp::new("dashboard").await;
+    t.user("admin", "correct horse battery", true).await;
+    t.user("bob", "correct horse battery", false).await;
+    let admin = basic("admin", "correct horse battery");
+    let bob = basic("bob", "correct horse battery");
+    let owner = t
+        .app
+        .objects(REPO_OWNER)
+        .unwrap()
+        .create(doc! {"name": "acme", "platform": "github", "is_organization": true})
+        .await
+        .unwrap();
+    let repo = t
+        .app
+        .objects(REPO)
+        .unwrap()
+        .create(doc! {"https_url": "https://github.com/acme/api.git", "ssh_url": "git@github.com:acme/api.git",
+                      "owner_id": owner.get_object_id("_id").unwrap(), "name": "api"})
+        .await
+        .unwrap();
+    let repo_id = repo.get_object_id("_id").unwrap();
+    let secret = sample_github_token();
+    let results = t.app.objects(SECRET_SCAN_RESULT).unwrap();
+    for (path, live, fp) in [
+        ("=cmd|' /C calc'!A0", true, false),
+        ("b.env", false, false),
+        ("c.env", false, true),
+    ] {
+        results
+            .create(doc! {"file_path": path, "secret_type": "github-pat", "secret_value": &secret,
+                          "repo_id": repo_id, "is_verified": live, "is_false_positive": fp, "source": "kubera"})
+            .await
+            .unwrap();
+    }
+    let asset = t
+        .app
+        .objects(ASSET)
+        .unwrap()
+        .find_one(doc! {"repo_id": repo_id})
+        .await
+        .unwrap()
+        .unwrap();
+    for (id, severity) in [("a", "critical"), ("b", "low"), ("c", "low")] {
+        t.app
+            .objects(VULNERABILITY)
+            .unwrap()
+            .create(
+                doc! {"asset_id": asset.get_object_id("_id").unwrap(), "source": "dependabot",
+                "external_id": id, "title": id, "severity": severity},
+            )
+            .await
+            .unwrap();
+    }
+
+    let (s, _) = t.json(get("/api/core/stats/", None)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = t.json(get("/api/core/stats/", Some(&bob))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "stats need view permissions");
+    let (s, v) = t.json(get("/api/core/stats/", Some(&admin))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["repositories"]["total"], 1);
+    assert_eq!(v["repositories"]["never_scanned"], 1);
+    assert_eq!(v["secrets"]["open"], 2);
+    assert_eq!(v["secrets"]["live"], 1);
+    assert_eq!(v["secrets"]["false_positives"], 1);
+    assert_eq!(v["secrets"]["top_repositories"][0]["name"], "acme/api");
+    assert_eq!(v["secrets"]["top_repositories"][0]["live"], 1);
+    assert_eq!(v["vulnerabilities"]["open"], 3);
+    assert_eq!(
+        v["vulnerabilities"]["open_by_severity"],
+        json!([
+            {"name": "critical", "count": 1}, {"name": "low", "count": 2}
+        ])
+    );
+    assert_eq!(
+        v["vulnerabilities"]["top_repositories"][0]["name"],
+        "acme/api"
+    );
+    let trend = v["trend"]["secrets"].as_array().unwrap();
+    assert_eq!(trend.len(), 30);
+    assert_eq!(trend[29]["count"], 3, "today's findings are counted");
+
+    // The page.
+    let staff = t.user("viewer", "correct horse battery", false).await;
+    t.app
+        .db
+        .collection::<mongodb::bson::Document>("auth_user")
+        .update_one(
+            doc! {"_id": staff.id},
+            doc! {"$set": {"is_staff": true, "permissions": ["core.view_secretscanresult", "core.view_vulnerability"]}},
+        )
+        .await
+        .unwrap();
+    let session = chitragupta::framework::auth::session::create(&t.app, staff.id)
+        .await
+        .unwrap();
+    let cookie = format!("sessionid={}", session.key);
+    let page = |url: &str| {
+        Request::get(url)
+            .header(header::HOST, "localhost")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (s, _, body) = t.request(page("/admin/dashboard/")).await;
+    let html = String::from_utf8_lossy(&body);
+    assert_eq!(s, StatusCode::OK, "{html}");
+    assert!(html.contains("Security overview"));
+    assert!(
+        html.contains("acme/api") || html.contains("acme&#x2f;api"),
+        "{html}"
+    );
+    assert!(html.contains("Needs rotation"));
+    assert!(!html.contains(&secret[4..]), "no secret on the dashboard");
+    let (_, _, body) = t.request(page("/admin/")).await;
+    assert!(unescape(&body).contains("/admin/dashboard/"));
+
+    // API export: the list's filters and redaction; spreadsheet formulas defused.
+    let (s, h, body) = t
+        .request(get(
+            "/api/core/secret-scan-results/export/?format=csv&is_false_positive=false",
+            Some(&bob),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        h[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/csv")
+    );
+    assert!(
+        h[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .contains("secret-scan-results-")
+    );
+    let csv = String::from_utf8_lossy(&body);
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), 3, "{csv}");
+    assert!(lines[0].starts_with("id,file_path,"), "{}", lines[0]);
+    assert!(!csv.contains(&secret), "redacted for non-superusers");
+    assert!(csv.contains("'=cmd"), "{csv}");
+    let (s, h, body) = t
+        .request(get(
+            "/api/core/vulnerabilities/export/?format=json&severity=low",
+            Some(&bob),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h[header::CONTENT_TYPE], "application/json");
+    let rows: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    let (s, _) = t
+        .json(get(
+            "/api/core/vulnerabilities/export/?format=xlsx",
+            Some(&bob),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = t.json(get("/api/core/vulnerabilities/export/", None)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Admin export: the change list's columns and filters.
+    let (s, _, body) = t
+        .request(page("/admin/core/vulnerability/export/?severity=critical"))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let csv = String::from_utf8_lossy(&body);
+    assert_eq!(csv.lines().count(), 2, "{csv}");
+    assert!(csv.lines().next().unwrap().contains("Severity"), "{csv}");
+    let (_, _, body) = t
+        .request(page("/admin/core/vulnerability/?severity=low"))
+        .await;
+    assert!(unescape(&body).contains("/admin/core/vulnerability/export/?severity=low"));
+    t.finish().await;
+}
+
+/// Page text with the escapes the templates use undone.
+fn unescape(body: &[u8]) -> String {
+    String::from_utf8_lossy(body)
+        .replace("&#x2f;", "/")
+        .replace("&amp;", "&")
+}
