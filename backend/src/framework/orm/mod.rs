@@ -203,6 +203,30 @@ impl Objects {
         Ok(updated)
     }
 
+    /// Set fields of every matching object (`QuerySet.update`): one write,
+    /// no `post_save` signals; cached lists are invalidated. Returns the
+    /// number of objects changed.
+    pub async fn update_where(&self, filter: Document, mut set: Document) -> OrmResult<u64> {
+        set.remove("_id");
+        for f in &self.meta.fields {
+            if f.auto_now {
+                set.insert(f.column, value::now());
+            }
+            if f.auto_now_add {
+                set.remove(f.column);
+            }
+        }
+        let r = self
+            .collection()
+            .update_many(filter, doc! {"$set": set})
+            .await
+            .map_err(db_error)?;
+        if r.modified_count > 0 {
+            self.bump_cache().await;
+        }
+        Ok(r.modified_count)
+    }
+
     /// `get_or_create(**lookup, defaults=defaults)`.
     pub async fn get_or_create(
         &self,

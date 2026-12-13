@@ -13,22 +13,22 @@
     {% endif %}
     <form method="post">
       <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
-      {% if can_delete %}
+      {% if actions %}
       <div class="actions">
-        <label>Action: <select name="action"><option value="">---------</option><option value="delete_selected">Delete selected {{ verbose_name_plural }}</option></select></label>
+        <label>Action: <select name="action"><option value="">---------</option>{% for a in actions %}<option value="{{ a.name }}">{{ a.label }}</option>{% endfor %}</select></label>
         <button type="submit" name="index" value="0">Go</button>
         <span class="small">{{ rows|length }} of {{ count }} selected on this page when checked</span>
       </div>
       {% endif %}
       <table id="result_list">
         <thead><tr>
-          {% if can_delete %}<th class="action-checkbox"><input type="checkbox" id="toggle" onclick="for (const c of document.querySelectorAll('.action-select')) c.checked = this.checked"></th>{% endif %}
+          {% if actions %}<th class="action-checkbox"><input type="checkbox" id="toggle" onclick="for (const c of document.querySelectorAll('.action-select')) c.checked = this.checked"></th>{% endif %}
           {% for c in columns %}<th>{% if c.sort_url %}<a href="{{ c.sort_url }}">{{ c.label }}{% if c.sorted == "asc" %} ▲{% elif c.sorted == "desc" %} ▼{% endif %}</a>{% else %}{{ c.label }}{% endif %}</th>{% endfor %}
         </tr></thead>
         <tbody>
         {% for r in rows %}
           <tr>
-            {% if can_delete %}<td class="action-checkbox"><input type="checkbox" name="_selected_action" value="{{ r.id }}" class="action-select"></td>{% endif %}
+            {% if actions %}<td class="action-checkbox"><input type="checkbox" name="_selected_action" value="{{ r.id }}" class="action-select"></td>{% endif %}
             {% for cell in r.cells %}
               {% if loop.first %}<th><a href="{{ r.url }}">{{ cell.text }}</a></th>
               {% elif cell.bool is not none %}<td><span class="bool {{ 'yes' if cell.bool else 'no' }}">{{ 'Yes' if cell.bool else 'No' }}</span></td>

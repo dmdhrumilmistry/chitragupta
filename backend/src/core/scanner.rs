@@ -41,6 +41,12 @@ pub struct GitScan {
 
 impl Scanner {
     pub fn new(s: &ScanSettings) -> Result<Self> {
+        Self::with_http(s, HttpOptions::default())
+    }
+
+    /// With other HTTP options for verification (tests point verifiers at a
+    /// local `http://` server; never allow plain HTTP for real secrets).
+    pub fn with_http(s: &ScanSettings, http: HttpOptions) -> Result<Self> {
         let loaded =
             kubera::template::load_set(&s.templates, true, &s.detectors, &s.exclude_detectors)
                 .context("loading Kubera templates")?;
@@ -59,11 +65,22 @@ impl Scanner {
             engine: Arc::new(engine),
             filter: Arc::new(filter),
             templates: by_id,
-            http: Http::new(HttpOptions::default())?,
+            http: Http::new(http)?,
             max_file_size: s.max_file_size,
             git_jobs: s.git_jobs,
             verify: s.verify,
         })
+    }
+
+    /// Ask the issuing platform whether a stored secret is still live.
+    /// `None`: no detector with that id is loaded.
+    pub async fn verify_parts(
+        &self,
+        detector: &str,
+        parts: &BTreeMap<String, String>,
+    ) -> Option<kubera::finding::Verification> {
+        let t = self.templates.get(detector)?;
+        Some(kubera::verify::verify_cached(&self.http, t, parts, None, true).await)
     }
 
     pub fn detectors(&self) -> usize {

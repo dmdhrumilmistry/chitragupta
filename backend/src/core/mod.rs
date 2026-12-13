@@ -8,6 +8,7 @@ pub mod models;
 pub mod scanner;
 pub mod sources;
 pub mod tasks;
+pub mod triage;
 pub mod views;
 
 use std::sync::Arc;
@@ -24,6 +25,7 @@ pub fn install(b: &mut AppBuilder) {
     models::register(b);
     tasks::register(&mut b.tasks);
     sources::register(&mut b.tasks);
+    triage::register(&mut b.tasks);
     b.signals
         .connect(Signal::PostSave, models::REPO_OWNER, owner_saved);
     b.signals

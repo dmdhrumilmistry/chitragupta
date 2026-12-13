@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use super::app::App;
 use super::auth::{self, Identity, User, hashers, session};
-use super::orm::meta::{FieldKind, ModelMeta};
+use super::orm::meta::{ActionRequest, FieldKind, ModelMeta};
 use super::orm::value::display_value;
 use super::orm::{FindOptions, Objects, OrmError, query};
 
@@ -894,6 +894,19 @@ async fn changelist(
         .cloned()
         .collect();
     let filters = sidebar(&app, &meta, &params).await;
+    let mut actions: Vec<Value> = meta
+        .admin
+        .actions
+        .iter()
+        .filter(|a| ctx.can(&meta, a.permission))
+        .map(|a| json!({"name": a.name, "label": a.label}))
+        .collect();
+    if ctx.can(&meta, "delete") {
+        actions.push(json!({
+            "name": "delete_selected",
+            "label": format!("Delete selected {}", meta.verbose_name_plural),
+        }));
+    }
     Ok(ctx
         .render(
             "change_list.html",
@@ -906,6 +919,7 @@ async fn changelist(
                 "add_url": (ctx.can(&meta, "add") && !meta.admin.no_add)
                     .then(|| format!("{}add/", list_url(&meta))),
                 "can_delete": ctx.can(&meta, "delete"),
+                "actions": actions,
                 "search_enabled": !meta.admin.search_fields.is_empty(),
                 "q": params.iter().find(|(k, _)| k == "q").map(|(_, v)| v.clone()).unwrap_or_default(),
                 "keep_params": keep,
@@ -939,11 +953,14 @@ async fn changelist_action(
     let ctx = Ctx::staff(&app, &headers, &list_url(&meta)).await?;
     let form = Form::parse(&body);
     ctx.check_csrf(&headers, &form)?;
-    if form.get("action") != Some("delete_selected") {
+    let action = form.get("action").unwrap_or_default();
+    let custom = meta.admin.actions.iter().find(|a| a.name == action);
+    if action != "delete_selected" && custom.is_none() {
         ctx.message("warning", "No action selected.").await;
         return Ok(Redirect::to(&list_url(&meta)).into_response());
     }
-    if !ctx.can(&meta, "delete") {
+    let permission = custom.map_or("delete", |a| a.permission);
+    if !ctx.can(&meta, permission) {
         return Err(forbidden());
     }
     let ids = parse_ids(&form.get_all("_selected_action"));
@@ -953,6 +970,22 @@ async fn changelist_action(
             "Items must be selected in order to perform actions on them. No items have been changed.",
         )
         .await;
+        return Ok(Redirect::to(&list_url(&meta)).into_response());
+    }
+    if let Some(a) = custom {
+        let req = ActionRequest {
+            app: app.clone(),
+            ids: ids.iter().filter_map(|b| b.as_object_id()).collect(),
+            username: ctx.user.username.clone(),
+        };
+        match (a.run)(req).await {
+            Ok(msg) => ctx.message("success", msg).await,
+            Err(e) => {
+                tracing::error!(action = a.name, error = %format!("{e:#}"), "admin action failed");
+                ctx.message("error", format!("{} failed: {e}", a.label))
+                    .await;
+            }
+        }
         return Ok(Redirect::to(&list_url(&meta)).into_response());
     }
     let objects = Objects::new(app.clone(), meta.clone());

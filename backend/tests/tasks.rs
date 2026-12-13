@@ -10,6 +10,7 @@ use chitragupta::framework::tasks::{TaskState, worker};
 use common::*;
 use mongodb::bson::{Document, doc, oid::ObjectId};
 use serde_json::{Value, json};
+use wiremock::matchers::header;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -579,5 +580,174 @@ async fn github_security_alerts_and_notifications() {
     // Without Advanced Security: reported, not an error.
     let out = run(&t, "sync_code_scanning_alerts", json!({})).await;
     assert_eq!(out["total_repos_triggered"], 1);
+    t.finish().await;
+}
+
+/// A detector whose verifier is `server`: `Bearer <key>` answered 200 is
+/// live, 401 is rejected.
+fn test_scanner(server: &str, dir: &std::path::Path) -> chitragupta::core::scanner::Scanner {
+    std::fs::write(
+        dir.join("cg-test-token.yaml"),
+        format!(
+            r#"id: cg-test-token
+name: Chitragupta Test Token
+platform: Test
+description: A token only the tests use.
+severity: high
+detect:
+  keywords: [cgtest_]
+  patterns:
+    - name: key
+      regex: '\b(cgtest_[a-z0-9]{{20}})\b'
+verify:
+  request:
+    url: {server}/whoami
+    auth: {{ type: bearer, token: "{{{{ key }}}}" }}
+  valid: {{ status: [200] }}
+  invalid: {{ status: [401] }}
+"#
+        ),
+    )
+    .unwrap();
+    let mut s = chitragupta::Settings::for_tests("unused").scan;
+    s.templates = vec![dir.to_path_buf()];
+    s.detectors = vec!["cg-test-token".into()];
+    chitragupta::core::scanner::Scanner::with_http(
+        &s,
+        kubera::http::HttpOptions {
+            allow_http: true,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reverify_closes_rotated_secrets_and_announces_live_ones() {
+    let vendor = MockServer::start().await;
+    let (rotated, leaked) = ("cgtest_aaaaaaaaaaaaaaaaaaaa", "cgtest_bbbbbbbbbbbbbbbbbbbb");
+    Mock::given(method("GET"))
+        .and(path("/whoami"))
+        .and(header(
+            "authorization",
+            format!("Bearer {rotated}").as_str(),
+        ))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&vendor)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/whoami"))
+        .and(header("authorization", format!("Bearer {leaked}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 1})))
+        .mount(&vendor)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/slack"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&vendor)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let scanner = test_scanner(&vendor.uri(), dir.path());
+    let slack = format!("{}/slack", vendor.uri());
+    let t = TestApp::with(
+        "reverify",
+        |s| s.alerts.slack_webhook_url = Some(slack),
+        |b| {
+            b.extension(chitragupta::core::Services::preset(None, Some(scanner)));
+        },
+    )
+    .await;
+    let results = t.app.objects(SECRET_SCAN_RESULT).unwrap();
+    let make = async |value: &str, extra: Document| {
+        let mut d = doc! {
+            "file_path": ".env", "file_line": 3, "secret_type": "cg-test-token",
+            "secret_value": value, "secret_parts": {"key": value}, "source": "kubera",
+        };
+        d.extend(extra);
+        results
+            .create(d)
+            .await
+            .unwrap()
+            .get_object_id("_id")
+            .unwrap()
+    };
+    let was_live = make(
+        rotated,
+        doc! {"is_verified": true, "verification_status": "verified"},
+    )
+    .await;
+    let now_live = make(
+        leaked,
+        doc! {"is_verified": false, "verification_status": "unknown"},
+    )
+    .await;
+    let dismissed = make(leaked, doc! {"is_false_positive": true}).await;
+    let legacy = results
+        .create(doc! {"file_path": "a", "secret_type": "github", "secret_value": "x"})
+        .await
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+
+    let out = run(&t, "reverify_open_secrets", json!({})).await;
+    assert_eq!(out["rotated"], 1, "{out}");
+    assert_eq!(out["live"], 1);
+    assert_eq!(out["newly_live"], 1);
+    assert_eq!(out["alerts_sent"], 1);
+    let get = async |id| results.get(id).await.unwrap().unwrap();
+    let d = get(was_live).await;
+    assert!(d.get_bool("is_rotated").unwrap());
+    assert_eq!(d.get_str("verification_status").unwrap(), "invalid");
+    assert!(d.get_datetime("rotated_at").is_ok());
+    let d = get(now_live).await;
+    assert!(d.get_bool("is_verified").unwrap());
+    assert!(!d.get_bool("is_rotated").unwrap_or(false));
+    assert!(
+        get(dismissed)
+            .await
+            .get_datetime("last_verified_at")
+            .is_err(),
+        "false positives are left alone"
+    );
+
+    // Asked for by id: results without parts cannot be verified.
+    let out = run(
+        &t,
+        "verify_secrets",
+        json!({"ids": [legacy.to_hex(), now_live.to_hex()]}),
+    )
+    .await;
+    assert_eq!(out["skipped"], 1, "{out}");
+    assert_eq!(out["live"], 1);
+    assert_eq!(out["newly_live"], 0, "already known to be live: {out}");
+
+    let slack: Vec<Value> = vendor
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/slack")
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(slack.len(), 1);
+    assert!(!slack[0].to_string().contains(leaked));
+    t.finish().await;
+}
+
+#[tokio::test]
+async fn default_schedule_names_registered_tasks() {
+    let t = TestApp::with(
+        "schedule",
+        |s| {
+            s.schedule = chitragupta::settings::DEFAULT_SCHEDULE
+                .iter()
+                .map(|(n, task, c)| (n.to_string(), (task.to_string(), c.to_string())))
+                .collect();
+        },
+        |_| {},
+    )
+    .await;
+    let entries = chitragupta::framework::tasks::beat::entries(&t.app).unwrap();
+    assert_eq!(entries.len(), chitragupta::settings::DEFAULT_SCHEDULE.len());
     t.finish().await;
 }

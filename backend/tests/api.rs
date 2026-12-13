@@ -4,7 +4,7 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use chitragupta::core::models::{REPO, REPO_OWNER, SECRET_SCAN_RESULT};
+use chitragupta::core::models::{ASSET, REPO, REPO_OWNER, SECRET_SCAN_RESULT, VULNERABILITY};
 use common::*;
 use mongodb::bson::doc;
 use serde_json::json;
@@ -513,5 +513,163 @@ async fn admin_masks_secrets_for_non_superusers() {
         .unwrap();
     assert_eq!(saved.get_str("secret_value").unwrap(), secret);
     assert!(saved.get_bool("is_false_positive").unwrap());
+    t.finish().await;
+}
+
+/// A staff member with these permissions, and their session cookie.
+async fn staff_cookie(t: &TestApp, name: &str, perms: &[&str]) -> (String, String) {
+    let staff = t.user(name, "correct horse battery", false).await;
+    t.app
+        .db
+        .collection::<mongodb::bson::Document>("auth_user")
+        .update_one(
+            doc! {"_id": staff.id},
+            doc! {"$set": {"is_staff": true, "permissions": perms}},
+        )
+        .await
+        .unwrap();
+    let session = chitragupta::framework::auth::session::create(&t.app, staff.id)
+        .await
+        .unwrap();
+    let csrf = "b".repeat(32);
+    (format!("sessionid={}; csrftoken={csrf}", session.key), csrf)
+}
+
+fn admin_post(url: &str, cookie: &str, body: String) -> Request<Body> {
+    Request::post(url)
+        .header(header::HOST, "localhost")
+        .header(header::ORIGIN, "http://localhost")
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn admin_triage_actions() {
+    let t = TestApp::new("admin_triage").await;
+    let results = t.app.objects(SECRET_SCAN_RESULT).unwrap();
+    let mut ids = vec![];
+    for path in [".env", "config.yml", "keep.txt"] {
+        let d = results
+            .create(doc! {"file_path": path, "secret_type": "github-token", "secret_value": "x"})
+            .await
+            .unwrap();
+        ids.push(d.get_object_id("_id").unwrap());
+    }
+    let url = "/admin/core/secretscanresult/";
+
+    // Viewing only: no actions offered, none accepted.
+    let (viewer, csrf) = staff_cookie(&t, "viewer", &["core.view_secretscanresult"]).await;
+    let page = |cookie: &str| {
+        Request::get(url)
+            .header(header::HOST, "localhost")
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (_, _, body) = t.request(page(&viewer)).await;
+    assert!(!String::from_utf8_lossy(&body).contains("mark_false_positive"));
+    let form = format!(
+        "csrfmiddlewaretoken={csrf}&action=mark_false_positive&_selected_action={}",
+        ids[0].to_hex()
+    );
+    let (s, _, _) = t.request(admin_post(url, &viewer, form)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    let (triager, csrf) = staff_cookie(
+        &t,
+        "triager",
+        &[
+            "core.view_secretscanresult",
+            "core.change_secretscanresult",
+            "core.change_vulnerability",
+        ],
+    )
+    .await;
+    let (_, _, body) = t.request(page(&triager)).await;
+    let html = String::from_utf8_lossy(&body);
+    assert!(html.contains("Mark selected as false positives"), "{html}");
+    assert!(
+        !html.contains("delete_selected"),
+        "deleting needs the delete permission"
+    );
+
+    let form = format!(
+        "csrfmiddlewaretoken={csrf}&action=mark_false_positive&_selected_action={}&_selected_action={}",
+        ids[0].to_hex(),
+        ids[1].to_hex()
+    );
+    let (s, _, _) = t.request(admin_post(url, &triager, form)).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let (_, _, body) = t.request(page(&triager)).await;
+    assert!(String::from_utf8_lossy(&body).contains("2 secrets were marked as false positives."));
+    for (i, id) in ids.iter().enumerate() {
+        let d = results.get(*id).await.unwrap().unwrap();
+        assert_eq!(d.get_bool("is_false_positive").unwrap_or(false), i < 2);
+        assert_eq!(d.get_str("triaged_by").ok(), (i < 2).then_some("triager"));
+    }
+
+    let form = format!(
+        "csrfmiddlewaretoken={csrf}&action=mark_rotated&_selected_action={}",
+        ids[2].to_hex()
+    );
+    t.request(admin_post(url, &triager, form)).await;
+    let d = results.get(ids[2]).await.unwrap().unwrap();
+    assert!(d.get_bool("is_rotated").unwrap());
+    assert!(d.get_datetime("rotated_at").is_ok());
+
+    // Re-verification is queued as a task.
+    let form = format!(
+        "csrfmiddlewaretoken={csrf}&action=reverify&_selected_action={}",
+        ids[2].to_hex()
+    );
+    t.request(admin_post(url, &triager, form)).await;
+    assert_eq!(t.app.queue.pending().await.unwrap(), 1);
+
+    // Vulnerabilities: states.
+    let owner = t
+        .app
+        .objects(REPO_OWNER)
+        .unwrap()
+        .create(doc! {"name": "acme", "platform": "github", "is_organization": true})
+        .await
+        .unwrap();
+    let repo = t
+        .app
+        .objects(REPO)
+        .unwrap()
+        .create(doc! {"https_url": "https://github.com/acme/api.git", "ssh_url": "git@github.com:acme/api.git",
+                      "owner_id": owner.get_object_id("_id").unwrap(), "name": "api"})
+        .await
+        .unwrap();
+    let asset = t
+        .app
+        .objects(ASSET)
+        .unwrap()
+        .find_one(doc! {"repo_id": repo.get_object_id("_id").unwrap()})
+        .await
+        .unwrap()
+        .unwrap();
+    let vulns = t.app.objects(VULNERABILITY).unwrap();
+    let v = vulns
+        .create(
+            doc! {"asset_id": asset.get_object_id("_id").unwrap(), "source": "dependabot",
+            "external_id": "x", "title": "t"},
+        )
+        .await
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+    let form = format!(
+        "csrfmiddlewaretoken={csrf}&action=mark_accepted_risk&_selected_action={}",
+        v.to_hex()
+    );
+    let (s, _, _) = t
+        .request(admin_post("/admin/core/vulnerability/", &triager, form))
+        .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let d = vulns.get(v).await.unwrap().unwrap();
+    assert_eq!(d.get_str("state").unwrap(), "accepted_risk");
     t.finish().await;
 }

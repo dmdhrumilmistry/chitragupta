@@ -1,0 +1,324 @@
+//! Triage of findings: re-verifying stored secrets against the issuing
+//! platform, and the admin's bulk actions (false positive, rotated,
+//! accepted risk, ...).
+//!
+//! A secret that was live and is now rejected has been rotated: it is
+//! closed (`is_rotated`). A secret that was not live and now is gets
+//! announced like a new live finding.
+
+use std::collections::BTreeMap;
+
+use anyhow::Result;
+use futures::StreamExt;
+use mongodb::bson::{self, Bson, Document, doc, oid::ObjectId};
+use serde_json::{Value, json};
+
+use super::alerts::{self, Alert, Kind};
+use super::models::{REPO, REPO_OWNER, SECRET_SCAN_RESULT, VULNERABILITY};
+use super::services;
+use crate::framework::App;
+use crate::framework::orm::meta::{ActionRequest, AdminAction};
+use crate::framework::orm::value::now;
+use crate::framework::tasks::{Kwargs, KwargsExt, Param, TaskRegistry};
+
+pub const VERIFY_SECRETS: &str = "verify_secrets";
+pub const REVERIFY_OPEN_SECRETS: &str = "reverify_open_secrets";
+
+pub fn register(t: &mut TaskRegistry) {
+    t.register(
+        VERIFY_SECRETS,
+        "Check whether stored secrets are still live, and close the ones that were rotated.",
+        vec![
+            Param::required("ids", "Secret scan result ids"),
+            Param::optional("concurrency", json!(10), "concurrent verification requests"),
+        ],
+        verify_secrets,
+    );
+    t.register(
+        REVERIFY_OPEN_SECRETS,
+        "Re-verify every open secret found by Kubera (not rotated, not a false positive).",
+        vec![
+            Param::optional("limit", json!(5000), "most secrets checked in one run"),
+            Param::optional("concurrency", json!(10), "concurrent verification requests"),
+        ],
+        reverify_open_secrets,
+    );
+}
+
+/// Secrets nobody has dealt with yet.
+pub fn open_secrets() -> Document {
+    doc! {"is_rotated": {"$ne": true}, "is_false_positive": {"$ne": true}}
+}
+
+async fn verify_secrets(app: App, kw: Kwargs) -> Result<Value> {
+    let ids: Vec<Bson> = match kw.get("ids") {
+        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
+        Some(Value::String(s)) => s.split(',').map(str::trim).collect(),
+        _ => vec![],
+    }
+    .into_iter()
+    .filter_map(|s| ObjectId::parse_str(s).ok())
+    .map(Bson::ObjectId)
+    .collect();
+    anyhow::ensure!(!ids.is_empty(), "ids must list secret scan result ids");
+    reverify(
+        &app,
+        doc! {"_id": {"$in": ids}},
+        0,
+        kw.usize_arg("concurrency")?,
+    )
+    .await
+}
+
+async fn reverify_open_secrets(app: App, kw: Kwargs) -> Result<Value> {
+    let lock = "lock:reverify_open_secrets";
+    if !app
+        .queue
+        .try_lock(lock, std::time::Duration::from_secs(6 * 3600))
+        .await?
+    {
+        return Ok(json!({"ok": true, "skipped": "already running"}));
+    }
+    let mut filter = open_secrets();
+    filter.insert("secret_parts", doc! {"$type": "object"});
+    let out = reverify(
+        &app,
+        filter,
+        kw.usize_arg("limit")?,
+        kw.usize_arg("concurrency")?,
+    )
+    .await;
+    app.queue.unlock(lock).await?;
+    out
+}
+
+/// Verify the matching results again and store what the platform says.
+async fn reverify(app: &App, filter: Document, limit: usize, concurrency: usize) -> Result<Value> {
+    let scanner = services::scanner(app).await?;
+    let results = app.objects(SECRET_SCAN_RESULT)?;
+    let collection = results.collection();
+    let mut find = collection.find(filter).sort(doc! {"_id": 1});
+    if limit > 0 {
+        find = find.limit(limit as i64);
+    }
+    let docs: Vec<Document> = futures::TryStreamExt::try_collect(find.await?).await?;
+    let checked = futures::stream::iter(docs)
+        .map(|d| {
+            let scanner = scanner.clone();
+            async move {
+                let parts: Option<BTreeMap<String, String>> = d
+                    .get_document("secret_parts")
+                    .ok()
+                    .and_then(|p| bson::from_document(p.clone()).ok());
+                let v = match parts {
+                    Some(p) if !p.is_empty() => {
+                        scanner
+                            .verify_parts(d.get_str("secret_type").unwrap_or(""), &p)
+                            .await
+                    }
+                    _ => None,
+                };
+                (d, v)
+            }
+        })
+        .buffer_unordered(concurrency.max(1))
+        .collect::<Vec<_>>()
+        .await;
+
+    let (mut live, mut rotated, mut unchanged, mut skipped) = (0, 0, 0, 0);
+    let mut newly_live = Vec::new();
+    for (d, v) in checked {
+        let Some(v) = v else {
+            skipped += 1;
+            continue;
+        };
+        let id = d.get_object_id("_id")?;
+        let status = v.status.to_string();
+        let was_live = d.get_bool("is_verified").unwrap_or(false);
+        let is_live = status == "verified";
+        let mut set = doc! {
+            "verification_status": &status,
+            "is_verified": is_live,
+            "last_verified_at": now(),
+        };
+        if was_live && status == "invalid" {
+            set.insert("is_rotated", true);
+            set.insert("rotated_at", now());
+            rotated += 1;
+        } else if is_live {
+            live += 1;
+            if !was_live {
+                newly_live.push(d.clone());
+            }
+        } else {
+            unchanged += 1;
+        }
+        results.update(id, set).await?;
+    }
+    let mut alerts_out = Vec::new();
+    for d in &newly_live {
+        alerts_out.push(stored_secret_alert(app, d).await);
+    }
+    let sent = alerts::notify(app, alerts_out).await;
+    Ok(json!({
+        "ok": true,
+        "live": live,
+        "rotated": rotated,
+        "not_live": unchanged,
+        "skipped": skipped,
+        "newly_live": newly_live.len(),
+        "alerts_sent": sent,
+    }))
+}
+
+/// An alert for a stored result that turned out to be live.
+async fn stored_secret_alert(app: &App, d: &Document) -> Alert {
+    let mut repository = String::new();
+    if let Ok(repo_id) = d.get_object_id("repo_id")
+        && let Ok(repos) = app.objects(REPO)
+        && let Ok(Some(r)) = repos.get(repo_id).await
+    {
+        let name = r.get_str("name").unwrap_or_default();
+        let owner = match (r.get_object_id("owner_id"), app.objects(REPO_OWNER)) {
+            (Ok(o), Ok(owners)) => owners
+                .get(o)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|o| o.get_str("name").ok().map(str::to_string)),
+            _ => None,
+        };
+        repository = owner.map_or_else(|| name.to_string(), |o| format!("{o}/{name}"));
+    }
+    let path = d.get_str("file_path").unwrap_or_default();
+    Alert {
+        kind: Kind::Secret,
+        severity: d.get_str("severity").unwrap_or("high").to_string(),
+        title: format!(
+            "{} is live again",
+            d.get_str("secret_type").unwrap_or("secret")
+        ),
+        repository,
+        location: (!path.is_empty()).then(|| {
+            match d
+                .get_i64("file_line")
+                .or(d.get_i32("file_line").map(i64::from))
+            {
+                Ok(l) => format!("{path}:{l}"),
+                Err(_) => path.to_string(),
+            }
+        }),
+        link: d.get_str("link").ok().map(str::to_string),
+        source: d.get_str("source").unwrap_or("kubera").to_string(),
+        live: Some(true),
+    }
+}
+
+fn plural(n: u64, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+async fn set_secrets(r: &ActionRequest, set: Document, done: &str) -> Result<String> {
+    let mut set = set;
+    set.insert("triaged_by", &r.username);
+    set.insert("triaged_at", now());
+    let n = r
+        .app
+        .objects(SECRET_SCAN_RESULT)?
+        .update_where(doc! {"_id": {"$in": r.ids.clone()}}, set)
+        .await?;
+    Ok(format!(
+        "{} {done}.",
+        plural(n, "secret was", "secrets were")
+    ))
+}
+
+/// Bulk actions of the secret scan results' change list.
+pub fn secret_actions() -> Vec<AdminAction> {
+    vec![
+        AdminAction::new(
+            "mark_false_positive",
+            "Mark selected as false positives",
+            |r| async move {
+                set_secrets(
+                    &r,
+                    doc! {"is_false_positive": true},
+                    "marked as false positives",
+                )
+                .await
+            },
+        ),
+        AdminAction::new("mark_rotated", "Mark selected as rotated", |r| async move {
+            set_secrets(
+                &r,
+                doc! {"is_rotated": true, "rotated_at": now()},
+                "marked as rotated",
+            )
+            .await
+        }),
+        AdminAction::new("reopen", "Reopen selected", |r| async move {
+            set_secrets(
+                &r,
+                doc! {"is_rotated": false, "rotated_at": Bson::Null, "is_false_positive": false},
+                "reopened",
+            )
+            .await
+        }),
+        AdminAction::new("reverify", "Re-verify selected secrets", |r| async move {
+            let ids: Vec<Value> = r.ids.iter().map(|i| json!(i.to_hex())).collect();
+            let n = ids.len() as u64;
+            let mut kw = Kwargs::new();
+            kw.insert("ids".into(), Value::Array(ids));
+            let kw = r
+                .app
+                .tasks
+                .bind(VERIFY_SECRETS, &[], &kw)
+                .map_err(anyhow::Error::msg)?;
+            let id = r.app.queue.enqueue(VERIFY_SECRETS, kw).await?;
+            Ok(format!(
+                "Re-verification of {} queued (task {id}).",
+                plural(n, "secret", "secrets")
+            ))
+        }),
+    ]
+}
+
+fn vuln_state(name: &'static str, label: &'static str, state: &'static str) -> AdminAction {
+    AdminAction::new(name, label, move |r| async move {
+        let n = r
+            .app
+            .objects(VULNERABILITY)?
+            .update_where(
+                doc! {"_id": {"$in": r.ids.clone()}},
+                doc! {"state": state, "triaged_by": &r.username, "triaged_at": now()},
+            )
+            .await?;
+        Ok(format!(
+            "{} set to {}.",
+            plural(n, "vulnerability was", "vulnerabilities were"),
+            state.replace('_', " ")
+        ))
+    })
+}
+
+/// Bulk actions of the vulnerabilities' change list.
+pub fn vulnerability_actions() -> Vec<AdminAction> {
+    vec![
+        vuln_state(
+            "mark_false_positive",
+            "Mark selected as false positives",
+            "false_positive",
+        ),
+        vuln_state(
+            "mark_accepted_risk",
+            "Accept the risk of selected",
+            "accepted_risk",
+        ),
+        vuln_state(
+            "mark_in_progress",
+            "Mark selected as in progress",
+            "in_progress",
+        ),
+        vuln_state("reopen", "Reopen selected", "open"),
+    ]
+}

@@ -249,6 +249,14 @@ pub fn register(b: &mut AppBuilder) {
                     .choices(SECRET_SOURCES)
                     .help("What found the secret."),
             )
+            .field(
+                Field::datetime("last_verified_at")
+                    .optional()
+                    .read_only()
+                    .help("When the platform was last asked whether the secret is live."),
+            )
+            .field(Field::char("triaged_by", 150).optional().read_only())
+            .field(Field::datetime("triaged_at").optional().read_only())
             .ordering(&["-created_at"])
             .index(&["repo", "fingerprint"])
             .display(|d| format!("SecretScanResult({}, {})", s(d, "file_path"), s(d, "secret_type")))
@@ -280,6 +288,7 @@ pub fn register(b: &mut AppBuilder) {
                     "source",
                 ],
                 list_per_page: 100,
+                actions: super::triage::secret_actions(),
                 ..Default::default()
             })
             .api(ApiOptions {
@@ -337,6 +346,8 @@ pub fn register(b: &mut AppBuilder) {
                     .read_only(),
             )
             .field(Field::json("raw_data").optional())
+            .field(Field::char("triaged_by", 150).optional().read_only())
+            .field(Field::datetime("triaged_at").optional().read_only())
             .unique_together(&["asset", "source", "external_id"])
             .ordering(&["-created_at"])
             .display(|d| {
@@ -385,6 +396,7 @@ pub fn register(b: &mut AppBuilder) {
                     "last_seen_at",
                 ],
                 list_per_page: 100,
+                actions: super::triage::vulnerability_actions(),
                 ..Default::default()
             })
             .api(ApiOptions {
