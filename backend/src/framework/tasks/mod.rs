@@ -253,6 +253,26 @@ const MAX_RECORDS: isize = 10_000;
 fn processing_key(worker: &str) -> String {
     format!("chitragupta:processing:{worker}")
 }
+/// A held lock; dropping it releases the lock.
+pub struct LockGuard {
+    app: App,
+    key: String,
+}
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let app = self.app.clone();
+        let key = std::mem::take(&mut self.key);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                if let Err(e) = app.queue.unlock(&key).await {
+                    tracing::warn!(lock = %key, error = %e, "releasing a lock failed");
+                }
+            });
+        }
+    }
+}
+
 fn record_key(id: &str) -> String {
     format!("chitragupta:task:{id}")
 }
@@ -260,7 +280,8 @@ fn record_key(id: &str) -> String {
 pub struct Memory {
     queue: Mutex<VecDeque<TaskMessage>>,
     records: Mutex<(HashMap<String, TaskRecord>, VecDeque<String>)>,
-    locks: Mutex<std::collections::HashSet<String>>,
+    /// Lock keys and when they expire.
+    locks: Mutex<HashMap<String, std::time::Instant>>,
     notify: Notify,
 }
 
@@ -528,7 +549,16 @@ impl TaskQueue {
     /// several scheduler processes).
     pub async fn try_lock(&self, key: &str, ttl: Duration) -> anyhow::Result<bool> {
         match self {
-            TaskQueue::Memory(m) => Ok(m.locks.lock().unwrap().insert(key.to_string())),
+            TaskQueue::Memory(m) => {
+                let now = std::time::Instant::now();
+                let mut locks = m.locks.lock().unwrap();
+                locks.retain(|_, until| *until > now);
+                if locks.contains_key(key) {
+                    return Ok(false);
+                }
+                locks.insert(key.to_string(), now + ttl.max(Duration::from_secs(1)));
+                Ok(true)
+            }
             TaskQueue::Redis { conn, .. } => {
                 let mut c = conn.clone();
                 let r: Option<String> = redis::cmd("SET")
@@ -542,6 +572,15 @@ impl TaskQueue {
                 Ok(r.is_some())
             }
         }
+    }
+
+    /// [`Self::try_lock`], released when the returned guard is dropped:
+    /// when the task returns, fails, times out or panics.
+    pub async fn lock(app: &App, key: &str, ttl: Duration) -> anyhow::Result<Option<LockGuard>> {
+        Ok(app.queue.try_lock(key, ttl).await?.then(|| LockGuard {
+            app: app.clone(),
+            key: key.to_string(),
+        }))
     }
 
     pub async fn unlock(&self, key: &str) -> anyhow::Result<()> {

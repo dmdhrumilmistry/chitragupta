@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -22,7 +22,9 @@ use crate::framework::api::{ApiError, ApiResult};
 use crate::framework::auth::User;
 
 pub const URL: &str = "/admin/dashboard/";
-const TREND_DAYS: i64 = 30;
+/// Periods the overview offers, in days.
+pub const PERIODS: &[u64] = &[7, 30, 90];
+const DEFAULT_PERIOD: u64 = 30;
 const TOP: i64 = 10;
 
 pub fn routes() -> axum::Router<App> {
@@ -38,22 +40,42 @@ fn allowed(u: &User) -> bool {
     can("secretscanresult") && can("vulnerability")
 }
 
+#[derive(serde::Deserialize)]
+struct Period {
+    days: Option<String>,
+}
+
+/// `?days=`, one of [`PERIODS`]; anything else means the default.
+fn period(p: &Period) -> u64 {
+    p.days
+        .as_deref()
+        .and_then(|d| d.parse().ok())
+        .filter(|d| PERIODS.contains(d))
+        .unwrap_or(DEFAULT_PERIOD)
+}
+
 async fn api(
     State(app): State<App>,
     identity: crate::framework::auth::Identity,
+    Query(p): Query<Period>,
 ) -> ApiResult<Json<Value>> {
     match identity.user() {
         None => Err(ApiError::not_authenticated()),
         Some(u) if !allowed(u) => Err(ApiError::forbidden()),
         Some(_) => Ok(Json(
-            stats(&app)
+            stats(&app, period(&p))
                 .await
                 .map_err(|e| ApiError::internal(format!("{e:#}")))?,
         )),
     }
 }
 
-async fn page(State(app): State<App>, headers: HeaderMap) -> Result<Response, Response> {
+async fn page(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(p): Query<Period>,
+) -> Result<Response, Response> {
+    let days = period(&p);
     let ctx = Ctx::staff(&app, &headers, URL).await?;
     if !allowed(&ctx.user) {
         return Err((
@@ -62,7 +84,7 @@ async fn page(State(app): State<App>, headers: HeaderMap) -> Result<Response, Re
         )
             .into_response());
     }
-    let mut s = match stats(&app).await {
+    let mut s = match stats(&app, days).await {
         Ok(s) => s,
         Err(e) => {
             tracing::error!(error = %format!("{e:#}"), "dashboard");
@@ -95,6 +117,12 @@ async fn page(State(app): State<App>, headers: HeaderMap) -> Result<Response, Re
             }
         }
     }
+    s["periods"] = json!(
+        PERIODS
+            .iter()
+            .map(|d| json!({"days": d, "url": format!("{URL}?days={d}"), "selected": *d == days}))
+            .collect::<Vec<_>>()
+    );
     s["title"] = json!("Security overview");
     s["heading"] = json!("Security overview");
     s["breadcrumbs"] = json!([{"label": "Security overview"}]);
@@ -151,10 +179,10 @@ async fn breakdown(c: &Collection<Document>, filter: Document, field: &str) -> R
         .collect())
 }
 
-/// Documents created per day over the last [`TREND_DAYS`] days, zeros kept.
-async fn trend(c: &Collection<Document>) -> Result<Vec<Value>> {
+/// Documents created per day over the last `days` days, zeros kept.
+async fn trend(c: &Collection<Document>, days: u64) -> Result<Vec<Value>> {
     let today = chrono::Utc::now().date_naive();
-    let first = today - chrono::Days::new(TREND_DAYS as u64 - 1);
+    let first = today - chrono::Days::new(days - 1);
     let since = first.and_hms_opt(0, 0, 0).unwrap().and_utc();
     let rows = aggregate(
         c,
@@ -170,7 +198,7 @@ async fn trend(c: &Collection<Document>) -> Result<Vec<Value>> {
     let by_day: HashMap<String, u64> = rows.iter().map(|d| (key(d), n(d, "count"))).collect();
     Ok(first
         .iter_days()
-        .take(TREND_DAYS as usize)
+        .take(days as usize)
         .map(|day| {
             let k = day.format("%Y-%m-%d").to_string();
             json!({"date": k, "count": by_day.get(&k).copied().unwrap_or(0)})
@@ -215,14 +243,42 @@ async fn repo_names(app: &App, ids: Vec<Bson>) -> Result<HashMap<ObjectId, Strin
         .collect())
 }
 
-/// Every number of the overview.
-pub async fn stats(app: &App) -> Result<Value> {
+/// Every number of the overview; trends and "new" counts cover `days`.
+pub async fn stats(app: &App, days: u64) -> Result<Value> {
+    let since = mongodb::bson::DateTime::from_chrono(
+        chrono::Utc::now() - chrono::Duration::days(days as i64),
+    );
+    let week_ago =
+        mongodb::bson::DateTime::from_chrono(chrono::Utc::now() - chrono::Duration::days(7));
     let repos = app.objects(REPO)?.collection();
     let secrets = app.objects(SECRET_SCAN_RESULT)?.collection();
     let vulns = app.objects(VULNERABILITY)?.collection();
 
     let total_repos = count(&repos, doc! {}).await?;
     let scanned = count(&repos, doc! {"last_scanned_at": {"$type": "date"}}).await?;
+    let scanned_this_week = count(&repos, doc! {"last_scanned_at": {"$gte": week_ago}}).await?;
+    let recent_scans: Vec<Value> = app
+        .objects(REPO)?
+        .find(
+            doc! {"last_scanned_at": {"$type": "date"}},
+            crate::framework::orm::FindOptions {
+                sort: Some(doc! {"last_scanned_at": -1}),
+                skip: None,
+                limit: Some(8),
+            },
+        )
+        .await?
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.get_object_id("_id").map(|i| i.to_hex()).unwrap_or_default(),
+                "name": r.get_str("name").unwrap_or_default(),
+                "scanned_at": r.get_datetime("last_scanned_at").ok().map(|d| d.to_chrono().format("%Y-%m-%d %H:%M").to_string()),
+                "open_secrets": n(r, "open_secrets"),
+                "live_secrets": n(r, "live_secrets"),
+            })
+        })
+        .collect();
     let owners = count(&app.objects(REPO_OWNER)?.collection(), doc! {}).await?;
 
     let open = open_secrets();
@@ -327,7 +383,8 @@ pub async fn stats(app: &App) -> Result<Value> {
                 .and_then(|i| asset_repo.get(&i).and_then(|r| names.get(r)).cloned())
                 .or_else(|| id.and_then(|i| asset_names.get(&i).cloned()))
                 .unwrap_or_else(|| "(unknown asset)".into());
-            json!({"name": name, "count": n(d, "count"), "severe": n(d, "severe")})
+            let repo = id.and_then(|i| asset_repo.get(&i)).map(|r| r.to_hex());
+            json!({"name": name, "id": repo, "count": n(d, "count"), "severe": n(d, "severe")})
         })
         .collect();
 
@@ -337,6 +394,9 @@ pub async fn stats(app: &App) -> Result<Value> {
             "total": total_repos,
             "scanned": scanned,
             "never_scanned": total_repos.saturating_sub(scanned),
+            "scanned_this_week": scanned_this_week,
+            "stale": total_repos.saturating_sub(scanned_this_week),
+            "recent_scans": recent_scans,
             "owners": owners,
         },
         "secrets": {
@@ -345,6 +405,8 @@ pub async fn stats(app: &App) -> Result<Value> {
             "live": count(&secrets, live).await?,
             "rotated": count(&secrets, doc! {"is_rotated": true}).await?,
             "false_positives": count(&secrets, doc! {"is_false_positive": true}).await?,
+            "new_in_period": count(&secrets, doc! {"created_at": {"$gte": since}}).await?,
+            "rotated_in_period": count(&secrets, doc! {"rotated_at": {"$gte": since}}).await?,
             "open_by_source": breakdown(&secrets, open.clone(), "source").await?,
             "top_repositories": top_secret_repos,
             "top_detectors": top_detectors,
@@ -352,15 +414,16 @@ pub async fn stats(app: &App) -> Result<Value> {
         "vulnerabilities": {
             "total": count(&vulns, doc! {}).await?,
             "open": count(&vulns, open_vulns.clone()).await?,
+            "new_in_period": count(&vulns, doc! {"created_at": {"$gte": since}}).await?,
             "open_by_severity": by_severity,
             "open_by_source": breakdown(&vulns, open_vulns, "source").await?,
             "by_state": breakdown(&vulns, doc! {}, "state").await?,
             "top_repositories": top_vuln_repos,
         },
         "trend": {
-            "days": TREND_DAYS,
-            "secrets": trend(&secrets).await?,
-            "vulnerabilities": trend(&vulns).await?,
+            "days": days,
+            "secrets": trend(&secrets, days).await?,
+            "vulnerabilities": trend(&vulns, days).await?,
         },
     }))
 }

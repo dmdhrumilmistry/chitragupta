@@ -19,7 +19,7 @@ use super::sources::{
 use crate::framework::App;
 use crate::framework::orm::Model;
 use crate::framework::orm::value::now;
-use crate::framework::tasks::{Kwargs, KwargsExt, Param, TaskRegistry};
+use crate::framework::tasks::{Kwargs, KwargsExt, Param, TaskQueue, TaskRegistry};
 
 pub const FETCH_OWNER_REPOS: &str = "fetch_owner_repos_task";
 pub const SCAN_REPO: &str = "scan_repo";
@@ -254,18 +254,10 @@ async fn scan_repo(app: App, kw: Kwargs) -> Result<Value> {
     };
     // One scan of a repository at a time.
     let lock = format!("scan_repo:{id}");
-    if !app
-        .queue
-        .try_lock(&lock, app.settings.task_time_limit)
-        .await?
-    {
+    let Some(_guard) = TaskQueue::lock(&app, &lock, app.settings.task_time_limit).await? else {
         return Ok(json!({"ok": false, "reason": "already_running"}));
-    }
-    let res = scan_locked(&app, repo, concurrency, only_verified).await;
-    if let Err(e) = app.queue.unlock(&lock).await {
-        tracing::warn!(error = %e, "releasing the scan lock failed");
-    }
-    res
+    };
+    scan_locked(&app, repo, concurrency, only_verified).await
 }
 
 async fn scan_locked(
@@ -334,10 +326,14 @@ async fn scan_locked(
             sha: sha.clone(),
         })
         .collect();
-    let mut set = doc! {
-        "scanned_refs": bson::to_bson(&tips)?,
-        "last_scanned_at": now(),
-    };
+    let mut set = doc! {"last_scanned_at": now()};
+    // The next scan reads only commits after these tips: move them forward
+    // only when every finding was saved, or the unsaved ones are lost.
+    if errors == 0 {
+        set.insert("scanned_refs", bson::to_bson(&tips)?);
+    } else {
+        tracing::warn!(repo = %repo.https_url, errors, "findings were not saved; the next scan reads the same commits again");
+    }
     if let Some(head) = head_of(&outcome.tips, repo.default_branch.as_deref())
         && head != repo.latest_commit_sha
     {
@@ -345,6 +341,7 @@ async fn scan_locked(
         set.insert("latest_commit_sha", head);
     }
     Repo::objects(&app).update(repo.id, set).await?;
+    super::repo_stats::refresh_quietly(&app, vec![repo.id]).await;
     let alerted = if new.is_empty() || !app.settings.alerts.enabled() {
         0
     } else {
@@ -599,6 +596,7 @@ async fn fetch_dependabot_alerts(app: App, kw: Kwargs) -> Result<Value> {
             }
         }
     }
+    super::repo_stats::refresh_quietly(&app, vec![ctx.repo.id]).await;
     let alerted = alerts::notify(&app, new).await;
     Ok(json!({
         "ok": true,

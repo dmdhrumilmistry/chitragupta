@@ -731,6 +731,19 @@ async fn reverify_closes_rotated_secrets_and_announces_live_ones() {
         .collect();
     assert_eq!(slack.len(), 1);
     assert!(!slack[0].to_string().contains(leaked));
+
+    // An inconclusive answer (the vendor is down) keeps what is known.
+    vendor.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/whoami"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&vendor)
+        .await;
+    let out = run(&t, "verify_secrets", json!({"ids": [now_live.to_hex()]})).await;
+    assert_eq!(out["live"], 0, "{out}");
+    let d = get(now_live).await;
+    assert!(d.get_bool("is_verified").unwrap(), "{d}");
+    assert!(!d.get_bool("is_rotated").unwrap_or(false));
     t.finish().await;
 }
 
@@ -749,5 +762,172 @@ async fn default_schedule_names_registered_tasks() {
     .await;
     let entries = chitragupta::framework::tasks::beat::entries(&t.app).unwrap();
     assert_eq!(entries.len(), chitragupta::settings::DEFAULT_SCHEDULE.len());
+    t.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failing_and_panicking_tasks_release_their_locks() {
+    use chitragupta::framework::tasks::TaskQueue;
+    let t = TestApp::with(
+        "locks",
+        |_| {},
+        |b| {
+            b.tasks.register(
+                "test_fail",
+                "Takes a lock, then fails.",
+                vec![],
+                |app, _| async move {
+                    let _g = TaskQueue::lock(&app, "lock:test_fail", Duration::from_secs(600))
+                        .await?
+                        .expect("free");
+                    anyhow::bail!("on purpose")
+                },
+            );
+            b.tasks.register(
+                "test_panic",
+                "Takes a lock, then panics.",
+                vec![],
+                |app, _| async move {
+                    let _g = TaskQueue::lock(&app, "lock:test_panic", Duration::from_secs(600))
+                        .await?
+                        .expect("free");
+                    if std::hint::black_box(true) {
+                        panic!("kaboom");
+                    }
+                    Ok(json!({}))
+                },
+            );
+        },
+    )
+    .await;
+    let failed = t.app.delay("test_fail", json!({})).await.unwrap();
+    let panicked = t.app.delay("test_panic", json!({})).await.unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let app = t.app.clone();
+    let w = tokio::spawn(async move {
+        worker::run(app, "test".into(), async {
+            let _ = rx.await;
+        })
+        .await
+    });
+    let mut done = false;
+    for _ in 0..100 {
+        let a = t.app.queue.record(&failed).await.unwrap().unwrap();
+        let b = t.app.queue.record(&panicked).await.unwrap().unwrap();
+        if a.state == TaskState::Failure && b.state == TaskState::Failure {
+            assert!(a.error.unwrap().contains("on purpose"));
+            assert!(b.error.unwrap().contains("task panicked: kaboom"));
+            done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(done, "both tasks end as failures");
+    tx.send(()).unwrap();
+    w.await.unwrap().unwrap();
+    for key in ["lock:test_fail", "lock:test_panic"] {
+        let mut free = false;
+        for _ in 0..50 {
+            if t.app
+                .queue
+                .try_lock(key, Duration::from_secs(5))
+                .await
+                .unwrap()
+            {
+                free = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(free, "{key} was released");
+    }
+    t.finish().await;
+}
+
+#[tokio::test]
+async fn repo_stats_count_open_findings() {
+    let t = TestApp::new("repostats").await;
+    let owner = t
+        .app
+        .objects(REPO_OWNER)
+        .unwrap()
+        .create(doc! {"name": "acme", "platform": "github"})
+        .await
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+    let mut repos = vec![];
+    for name in ["api", "web"] {
+        repos.push(
+            t.app
+                .objects(REPO)
+                .unwrap()
+                .create(doc! {"name": name, "owner_id": owner,
+                "https_url": format!("https://github.com/acme/{name}.git"),
+                "ssh_url": format!("git@github.com:acme/{name}.git")})
+                .await
+                .unwrap()
+                .get_object_id("_id")
+                .unwrap(),
+        );
+    }
+    let secrets = t.app.objects(SECRET_SCAN_RESULT).unwrap();
+    for (live, rotated, fp) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
+        secrets
+            .create(doc! {"repo_id": repos[0], "file_path": "a", "secret_type": "x", "secret_value": "y",
+                "is_verified": live, "is_rotated": rotated, "is_false_positive": fp})
+            .await
+            .unwrap();
+    }
+    let asset = t
+        .app
+        .objects(ASSET)
+        .unwrap()
+        .find_one(doc! {"repo_id": repos[0]})
+        .await
+        .unwrap()
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+    for (id, severity, state) in [
+        ("a", "critical", "open"),
+        ("b", "high", "fixed"),
+        ("c", "low", "open"),
+    ] {
+        t.app
+            .objects(VULNERABILITY)
+            .unwrap()
+            .create(
+                doc! {"asset_id": asset, "source": "dependabot", "external_id": id,
+                "title": id, "severity": severity, "state": state},
+            )
+            .await
+            .unwrap();
+    }
+    // Stale counts on the other repository are reset.
+    t.app
+        .objects(REPO)
+        .unwrap()
+        .collection()
+        .update_one(doc! {"_id": repos[1]}, doc! {"$set": {"open_secrets": 9}})
+        .await
+        .unwrap();
+
+    let out = run(&t, "refresh_repo_stats", json!({})).await;
+    assert_eq!(out["repos"], 2, "{out}");
+    let get = async |id| t.app.objects(REPO).unwrap().get(id).await.unwrap().unwrap();
+    let r = get(repos[0]).await;
+    assert_eq!(r.get_i64("open_secrets").unwrap(), 2, "{r}");
+    assert_eq!(r.get_i64("live_secrets").unwrap(), 1);
+    assert_eq!(r.get_i64("open_vulnerabilities").unwrap(), 2);
+    assert_eq!(r.get_i64("severe_vulnerabilities").unwrap(), 1);
+    let r = get(repos[1]).await;
+    assert_eq!(r.get_i64("open_secrets").unwrap(), 0, "{r}");
+    assert_eq!(r.get_i64("live_secrets").unwrap(), 0);
     t.finish().await;
 }

@@ -248,6 +248,9 @@ impl Field {
     }
 }
 
+/// Extra links on an object's change page: (label, url).
+pub type LinksFn = fn(&Document) -> Vec<(String, String)>;
+
 /// Options of the model's page in the admin site (Django's `ModelAdmin`).
 #[derive(Debug, Clone, Default)]
 pub struct AdminOptions {
@@ -264,6 +267,8 @@ pub struct AdminOptions {
     pub no_add: bool,
     /// Bulk actions of the change list, besides "Delete selected".
     pub actions: Vec<AdminAction>,
+    /// Links shown on an object's page: (label, url).
+    pub links: Option<LinksFn>,
 }
 
 /// What an admin action receives.

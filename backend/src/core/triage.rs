@@ -15,11 +15,11 @@ use serde_json::{Value, json};
 
 use super::alerts::{self, Alert, Kind};
 use super::models::{REPO, REPO_OWNER, SECRET_SCAN_RESULT, VULNERABILITY};
-use super::services;
+use super::{repo_stats, services};
 use crate::framework::App;
 use crate::framework::orm::meta::{ActionRequest, AdminAction};
 use crate::framework::orm::value::now;
-use crate::framework::tasks::{Kwargs, KwargsExt, Param, TaskRegistry};
+use crate::framework::tasks::{Kwargs, KwargsExt, Param, TaskQueue, TaskRegistry};
 
 pub const VERIFY_SECRETS: &str = "verify_secrets";
 pub const REVERIFY_OPEN_SECRETS: &str = "reverify_open_secrets";
@@ -71,25 +71,19 @@ async fn verify_secrets(app: App, kw: Kwargs) -> Result<Value> {
 }
 
 async fn reverify_open_secrets(app: App, kw: Kwargs) -> Result<Value> {
-    let lock = "lock:reverify_open_secrets";
-    if !app
-        .queue
-        .try_lock(lock, std::time::Duration::from_secs(6 * 3600))
-        .await?
-    {
+    let (limit, concurrency) = (kw.usize_arg("limit")?, kw.usize_arg("concurrency")?);
+    let Some(_guard) = TaskQueue::lock(
+        &app,
+        "lock:reverify_open_secrets",
+        app.settings.task_time_limit,
+    )
+    .await?
+    else {
         return Ok(json!({"ok": true, "skipped": "already running"}));
-    }
+    };
     let mut filter = open_secrets();
     filter.insert("secret_parts", doc! {"$type": "object"});
-    let out = reverify(
-        &app,
-        filter,
-        kw.usize_arg("limit")?,
-        kw.usize_arg("concurrency")?,
-    )
-    .await;
-    app.queue.unlock(lock).await?;
-    out
+    reverify(&app, filter, limit, concurrency).await
 }
 
 /// Verify the matching results again and store what the platform says.
@@ -97,7 +91,11 @@ async fn reverify(app: &App, filter: Document, limit: usize, concurrency: usize)
     let scanner = services::scanner(app).await?;
     let results = app.objects(SECRET_SCAN_RESULT)?;
     let collection = results.collection();
-    let mut find = collection.find(filter).sort(doc! {"_id": 1});
+    // Least recently checked first (never checked before all), so a limit
+    // works through every secret over successive runs.
+    let mut find = collection
+        .find(filter)
+        .sort(doc! {"last_verified_at": 1, "_id": 1});
     if limit > 0 {
         find = find.limit(limit as i64);
     }
@@ -127,6 +125,10 @@ async fn reverify(app: &App, filter: Document, limit: usize, concurrency: usize)
 
     let (mut live, mut rotated, mut unchanged, mut skipped) = (0, 0, 0, 0);
     let mut newly_live = Vec::new();
+    let touched: Vec<ObjectId> = checked
+        .iter()
+        .filter_map(|(d, _)| d.get_object_id("repo_id").ok())
+        .collect();
     for (d, v) in checked {
         let Some(v) = v else {
             skipped += 1;
@@ -136,11 +138,13 @@ async fn reverify(app: &App, filter: Document, limit: usize, concurrency: usize)
         let status = v.status.to_string();
         let was_live = d.get_bool("is_verified").unwrap_or(false);
         let is_live = status == "verified";
-        let mut set = doc! {
-            "verification_status": &status,
-            "is_verified": is_live,
-            "last_verified_at": now(),
-        };
+        let mut set = doc! {"verification_status": &status, "last_verified_at": now()};
+        // Only a definite answer changes whether the secret counts as live:
+        // an outage (`unknown`) must not hide a later rotation.
+        let conclusive = is_live || status == "invalid";
+        if conclusive {
+            set.insert("is_verified", is_live);
+        }
         if was_live && status == "invalid" {
             set.insert("is_rotated", true);
             set.insert("rotated_at", now());
@@ -155,6 +159,7 @@ async fn reverify(app: &App, filter: Document, limit: usize, concurrency: usize)
         }
         results.update(id, set).await?;
     }
+    repo_stats::refresh_quietly(app, touched).await;
     let mut alerts_out = Vec::new();
     for d in &newly_live {
         alerts_out.push(stored_secret_alert(app, d).await);
@@ -227,6 +232,8 @@ async fn set_secrets(r: &ActionRequest, set: Document, done: &str) -> Result<Str
         .objects(SECRET_SCAN_RESULT)?
         .update_where(doc! {"_id": {"$in": r.ids.clone()}}, set)
         .await?;
+    let repos = repo_stats::repos_of(&r.app, SECRET_SCAN_RESULT, &r.ids).await;
+    repo_stats::refresh_quietly(&r.app, repos).await;
     Ok(format!(
         "{} {done}.",
         plural(n, "secret was", "secrets were")
@@ -293,6 +300,8 @@ fn vuln_state(name: &'static str, label: &'static str, state: &'static str) -> A
                 doc! {"state": state, "triaged_by": &r.username, "triaged_at": now()},
             )
             .await?;
+        let repos = repo_stats::repos_of(&r.app, VULNERABILITY, &r.ids).await;
+        repo_stats::refresh_quietly(&r.app, repos).await;
         Ok(format!(
             "{} set to {}.",
             plural(n, "vulnerability was", "vulnerabilities were"),

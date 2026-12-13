@@ -35,14 +35,32 @@ and a task scheduler, on MongoDB and Redis.
   incoming webhook and/or a JSON webhook signed with HMAC-SHA256
   (`X-Chitragupta-Signature: sha256=<hex>`). Secret values are never sent,
   only a redacted form.
-- **Security overview** at `/admin/dashboard/`: scan coverage, open and live
-  secrets, open vulnerabilities by severity, the riskiest repositories and
-  detectors, and 30-day trends; the same numbers as JSON at
-  `/api/core/stats/`.
+- **Repository risk**: every repository carries its counts of live and open
+  secrets and of open and critical/high vulnerabilities, so the repository
+  list sorts by risk or by last scan. The counts are refreshed after every
+  scan, import and triage action, and every night. From the list, queue a
+  scan, import GitHub alerts or recount the chosen repositories; a
+  repository's page links to its open secrets, open vulnerabilities and
+  GitHub.
+- **Security overview** at `/admin/dashboard/`: scan coverage and stale
+  repositories, open and live secrets, new and rotated secrets, open
+  vulnerabilities by severity, the riskiest repositories and detectors, the
+  latest scans, and trends over 7, 30 or 90 days (`?days=`); the same
+  numbers as JSON at `/api/core/stats/?days=`. Every number links to the
+  list it counts.
+- **Users and permissions**: each user has a permissions page
+  (`/admin/auth/user/<id>/permissions/`) with a grid of view, add, change and
+  delete permissions per model, "everything in app" (`core.*`), the right to
+  queue tasks, and the built-in roles Viewer, Triager and Operator. Users can
+  be activated and deactivated in bulk. Staff can grant only permissions they
+  hold themselves; only superusers can make or edit superusers; nobody can
+  remove their own active, staff or superuser status.
 - **Exports**: every API list downloads as CSV or JSON at
   `<list>/export/?format=csv|json`, with the list's filters, search,
   ordering and redaction; every admin change list has an "Export CSV" link.
-- **Admin site** at `/admin/`: lists with search, filters and pagination,
+- **Admin site** at `/admin/`: lists with search, filters with counts
+  (date filters: today, past 7, 30 or 90 days, this month or year, older
+  than 90 days, no date), sortable columns and pagination,
   add/change/delete forms with validation, bulk delete with a cascade preview,
   users and API tokens, and a task page to queue tasks and read their results.
 - **REST API** at `/api/core/`: list, create, retrieve, update and delete for
@@ -132,6 +150,7 @@ number of workers can share one Redis queue.
 | `sync_secret_scanning_alerts` | `organization_only=true` | 02:30 daily |
 | `verify_secrets` | `ids`, `concurrency=10` | |
 | `reverify_open_secrets` | `limit=5000`, `concurrency=10` | 03:00 daily |
+| `refresh_repo_stats` | | 04:00 daily |
 
 Change or disable a schedule entry with `SCHEDULE_<ENTRY>=<cron>|off`, for
 example `SCHEDULE_SYNC_DEPENDABOT_ALERTS=off`.
@@ -197,6 +216,17 @@ cd backend
 make test    # needs MongoDB on 127.0.0.1:27017 and Redis on 6379
 make lint
 ```
+
+## Roles
+
+| Role | Permissions |
+| --- | --- |
+| Viewer | view owners, repositories, assets, secrets and vulnerabilities |
+| Triager | Viewer, and change secrets and vulnerabilities (triage, re-verify) |
+| Operator | everything in the core app (`core.*`) and queueing tasks (`framework.run_task`) |
+
+Applying a role replaces the user's permissions and gives staff status.
+Pick "Custom" on the permissions page to set them one by one.
 
 ## Roadmap
 

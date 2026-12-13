@@ -218,8 +218,14 @@ pub async fn render_form(
                 .can(meta, "delete")
                 .then(|| format!("{}{}/delete/", list_url(meta), id.to_hex()));
             let mut tools = Vec::new();
-            if meta.label == auth::USER && can_change {
+            if meta.label == auth::USER && can_change && super::users::may_manage(&ctx.user, d) {
+                tools.push(json!({"label": "Permissions", "url": format!("{}{}/permissions/", list_url(meta), id.to_hex())}));
                 tools.push(json!({"label": "Change password", "url": format!("{}{}/password/", list_url(meta), id.to_hex())}));
+            }
+            if let Some(links) = meta.admin.links {
+                for (label, url) in links(d) {
+                    tools.push(json!({"label": label, "url": url}));
+                }
             }
             (format!("{verb} {}", meta.verbose_name), name, tools, delete)
         }
@@ -392,6 +398,28 @@ pub async fn save(
         Ok(s) => s,
         Err(errors) => return render_form(ctx, meta, existing, Some(form), &errors).await,
     };
+    if let Some(d) = existing {
+        let mut problems = Vec::new();
+        if is_user(meta) {
+            if !super::users::may_manage(&ctx.user, d) {
+                return Err(super::forbidden());
+            }
+            problems = super::users::check_change(&ctx.user, d, &set);
+        }
+        // A token belongs to the user it was made for, for good.
+        if is_token(meta)
+            && set
+                .get("user_id")
+                .is_some_and(|u| Some(u) != d.get("user_id"))
+        {
+            problems.push("The user of an API token cannot be changed.".into());
+        }
+        if !problems.is_empty() {
+            let mut errors = ValidationErrors::new();
+            errors.insert("non_field_errors".into(), problems);
+            return render_form(ctx, meta, existing, Some(form), &errors).await;
+        }
+    }
     let objects = Objects::new(ctx.app.clone(), meta.clone());
     let saved = match existing {
         Some(d) => objects

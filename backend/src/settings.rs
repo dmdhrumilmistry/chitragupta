@@ -137,6 +137,7 @@ pub struct ScanSettings {
 
 /// The default beat schedule, the same times as the Celery deployment (UTC).
 pub const DEFAULT_SCHEDULE: &[(&str, &str, &str)] = &[
+    ("refresh_repo_stats", "refresh_repo_stats", "0 4 * * *"),
     ("sync_user_repos", "sync_user_repos", "0 0 * * *"),
     (
         "sync_github_org_users",

@@ -14,4 +14,4 @@ pub mod server;
 pub mod signals;
 pub mod tasks;
 
-pub use app::{App, AppBuilder};
+pub use app::{App, AppBuilder, Role};

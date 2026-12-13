@@ -6,6 +6,8 @@ pub mod alerts;
 pub mod dashboard;
 pub mod github;
 pub mod models;
+pub mod repo_actions;
+pub mod repo_stats;
 pub mod scanner;
 pub mod sources;
 pub mod tasks;
@@ -27,8 +29,38 @@ pub fn install(b: &mut AppBuilder) {
     tasks::register(&mut b.tasks);
     sources::register(&mut b.tasks);
     triage::register(&mut b.tasks);
+    repo_stats::register(&mut b.tasks);
     b.template("dashboard.html", include_str!("templates/dashboard.html"));
     b.admin_link("Security overview", dashboard::URL);
+    b.role(
+        "Viewer",
+        "Read-only: sees repositories, findings and the security overview.",
+        &[
+            "core.view_repoowner",
+            "core.view_repo",
+            "core.view_asset",
+            "core.view_secretscanresult",
+            "core.view_vulnerability",
+        ],
+    );
+    b.role(
+        "Triager",
+        "A viewer who can also triage secrets and vulnerabilities and queue re-verification.",
+        &[
+            "core.view_repoowner",
+            "core.view_repo",
+            "core.view_asset",
+            "core.view_secretscanresult",
+            "core.change_secretscanresult",
+            "core.view_vulnerability",
+            "core.change_vulnerability",
+        ],
+    );
+    b.role(
+        "Operator",
+        "Everything in the core app, and running background tasks (scans, imports, syncs).",
+        &["core.*", crate::framework::admin::RUN_TASK_PERM],
+    );
     b.signals
         .connect(Signal::PostSave, models::REPO_OWNER, owner_saved);
     b.signals

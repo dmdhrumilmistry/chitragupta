@@ -81,6 +81,7 @@ pub fn register(b: &mut AppBuilder) {
                 search_fields: vec!["name", "platform"],
                 list_filter: vec!["platform", "is_organization", "updated_at"],
                 list_per_page: 100,
+                links: Some(super::repo_actions::owner_links),
                 ..Default::default()
             })
             .api(ApiOptions {
@@ -115,6 +116,27 @@ pub fn register(b: &mut AppBuilder) {
                     .help("Branch and tag tips at the last successful secret scan; later scans only read newer commits."),
             )
             .field(Field::datetime("last_scanned_at").optional().read_only())
+            .field(
+                Field::int("open_secrets")
+                    .default(Bson::Int64(0))
+                    .read_only()
+                    .help("Secrets neither rotated nor false positives."),
+            )
+            .field(
+                Field::int("live_secrets")
+                    .default(Bson::Int64(0))
+                    .read_only()
+                    .verbose("live secrets")
+                    .help("Open secrets the platform confirmed live."),
+            )
+            .field(Field::int("open_vulnerabilities").default(Bson::Int64(0)).read_only())
+            .field(
+                Field::int("severe_vulnerabilities")
+                    .default(Bson::Int64(0))
+                    .read_only()
+                    .verbose("critical/high")
+                    .help("Open critical and high vulnerabilities."),
+            )
             .ordering(&["-created_at"])
             .display(|d| {
                 let owner = d
@@ -135,24 +157,33 @@ pub fn register(b: &mut AppBuilder) {
                 list_display: vec![
                     "name",
                     "owner__name",
-                    "platform",
-                    "latest_commit_sha",
-                    "previous_commit_sha",
-                    "is_fork",
-                    "is_private",
-                    "size_in_kb",
+                    "live_secrets",
+                    "open_secrets",
+                    "severe_vulnerabilities",
+                    "open_vulnerabilities",
                     "last_scanned_at",
+                    "is_private",
+                    "is_fork",
                     "created_at",
-                    "updated_at",
                 ],
                 search_fields: vec!["name", "owner__name", "https_url", "latest_commit_sha"],
-                list_filter: vec!["owner", "platform", "is_fork", "is_private", "last_scanned_at"],
+                list_filter: vec!["owner", "platform", "is_fork", "is_private", "last_scanned_at", "created_at"],
                 list_per_page: 100,
+                actions: super::repo_actions::actions(),
+                links: Some(super::repo_actions::repo_links),
                 ..Default::default()
             })
             .api(ApiOptions {
                 route: Some("repos"),
-                filter_fields: vec!["owner__name", "platform", "is_private", "is_fork", "name"],
+                filter_fields: vec![
+                    "owner__name",
+                    "platform",
+                    "is_private",
+                    "is_fork",
+                    "name",
+                    "live_secrets",
+                    "open_secrets",
+                ],
                 expand: vec!["owner"],
                 exclude: vec!["scanned_refs"],
                 cache: true,
@@ -392,8 +423,10 @@ pub fn register(b: &mut AppBuilder) {
                     "severity",
                     "state",
                     "source",
+                    "asset__repo",
                     "asset__repo__owner__name",
                     "last_seen_at",
+                    "created_at",
                 ],
                 list_per_page: 100,
                 actions: super::triage::vulnerability_actions(),

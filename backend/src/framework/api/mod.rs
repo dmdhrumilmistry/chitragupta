@@ -579,8 +579,13 @@ pub async fn update(
     let id = parse_id(&id)?;
     let existing = objects.get(id).await?.ok_or_else(ApiError::not_found)?;
     let data = json_object(&body)?;
+    // Non-superusers only ever see secrets masked: a masked value sent back
+    // (a fetched object saved again) must not replace the real one. Their
+    // updates leave sensitive fields as they are.
+    let keep_secrets = !identity.is_superuser() && meta.fields.iter().any(|f| f.sensitive);
     let inputs: BTreeMap<String, Input> = data
         .iter()
+        .filter(|(k, _)| !keep_secrets || !meta.field_named(k).is_some_and(|f| f.sensitive))
         .map(|(k, v)| (k.clone(), Input::Json(v)))
         .collect();
     let set = clean(
@@ -589,7 +594,7 @@ pub async fn update(
         &inputs,
         Mode::Update {
             existing: &existing,
-            partial: method == Method::PATCH,
+            partial: method == Method::PATCH || keep_secrets,
         },
     )
     .await

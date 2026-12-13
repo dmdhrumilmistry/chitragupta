@@ -240,7 +240,13 @@ pub fn check_csrf(
                 .map(str::to_string)
         })
         .ok_or("CSRF Failed: CSRF token missing.")?;
-    if cookie.len() == given.len() && bool::from(cookie.as_bytes().ct_eq(given.as_bytes())) {
+    // Only a token this server could have issued (an empty or short one
+    // would let anyone who can set the cookie pass).
+    let well_formed = cookie.len() == 32 && cookie.chars().all(|c| c.is_ascii_alphanumeric());
+    if well_formed
+        && cookie.len() == given.len()
+        && bool::from(cookie.as_bytes().ct_eq(given.as_bytes()))
+    {
         Ok(())
     } else {
         Err("CSRF Failed: CSRF token incorrect.")

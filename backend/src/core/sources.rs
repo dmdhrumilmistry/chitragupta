@@ -291,6 +291,7 @@ async fn fetch_code_scanning_alerts(app: App, kw: Kwargs) -> Result<Value> {
             }
         }
     }
+    super::repo_stats::refresh_quietly(&app, vec![ctx.repo.id]).await;
     let alerted = alerts::notify(&app, new).await;
     Ok(json!({
         "ok": true,
@@ -432,6 +433,7 @@ async fn fetch_secret_scanning_alerts(app: App, kw: Kwargs) -> Result<Value> {
             }
         }
     }
+    super::repo_stats::refresh_quietly(&app, vec![ctx.repo.id]).await;
     let alerted = alerts::notify(&app, new).await;
     Ok(json!({
         "ok": true,
