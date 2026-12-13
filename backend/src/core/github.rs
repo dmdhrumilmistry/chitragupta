@@ -399,6 +399,59 @@ mod tests {
     use wiremock::matchers::{header as h, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    /// The GitHub App JWT is RS256-signed and verifies with the public key.
+    /// The key pair is generated for the test, so no key lives in the repo.
+    #[test]
+    fn app_jwt_is_rs256_signed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (private, public) = (dir.path().join("k.pem"), dir.path().join("k.pub"));
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("openssl")
+                .args(args)
+                .output()
+                .expect("openssl is needed for this test");
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&[
+            "genrsa",
+            "-traditional",
+            "-out",
+            private.to_str().unwrap(),
+            "2048",
+        ]);
+        run(&[
+            "rsa",
+            "-in",
+            private.to_str().unwrap(),
+            "-pubout",
+            "-out",
+            public.to_str().unwrap(),
+        ]);
+        let pem = std::fs::read(&private).unwrap();
+        let key = jsonwebtoken::EncodingKey::from_rsa_pem(&pem).unwrap();
+        let jwt = GitHub::app_jwt("12345", &key).unwrap();
+
+        let public = std::fs::read(&public).unwrap();
+        let mut v = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+        v.set_required_spec_claims(&["exp", "iat", "iss"]);
+        v.set_issuer(&["12345"]);
+        let data = jsonwebtoken::decode::<serde_json::Value>(
+            &jwt,
+            &jsonwebtoken::DecodingKey::from_rsa_pem(&public).unwrap(),
+            &v,
+        )
+        .unwrap();
+        let (iat, exp) = (
+            data.claims["iat"].as_i64().unwrap(),
+            data.claims["exp"].as_i64().unwrap(),
+        );
+        assert!(exp - iat <= 600, "GitHub allows at most 10 minutes");
+    }
+
     #[test]
     fn link_header_parsing() {
         let l = r#"<https://api.github.com/x?page=2>; rel="next", <https://api.github.com/x?page=5>; rel="last""#;
