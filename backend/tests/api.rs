@@ -12,10 +12,10 @@ use serde_json::json;
 #[tokio::test]
 async fn trigger_task_permissions_and_validation() {
     let t = TestApp::new("trigger").await;
-    t.user("admin", "correct horse battery", true).await;
-    t.user("bob", "correct horse battery", false).await;
-    let admin = basic("admin", "correct horse battery");
-    let bob = basic("bob", "correct horse battery");
+    t.user("admin", password(), true).await;
+    t.user("bob", password(), false).await;
+    let admin = basic("admin", password());
+    let bob = basic("bob", password());
     let body = json!({"task_name": "sync_user_repos"});
 
     let (s, v) = t
@@ -38,7 +38,7 @@ async fn trigger_task_permissions_and_validation() {
         .json(send_json(
             "POST",
             "/api/core/trigger-task/",
-            Some(&basic("admin", "wrong")),
+            Some(&basic("admin", &password()[1..])),
             &body,
         ))
         .await;
@@ -123,8 +123,8 @@ async fn trigger_task_permissions_and_validation() {
 #[tokio::test]
 async fn crud_filters_and_signals() {
     let t = TestApp::new("crud").await;
-    t.user("admin", "correct horse battery", true).await;
-    let admin = basic("admin", "correct horse battery");
+    t.user("admin", password(), true).await;
+    let admin = basic("admin", password());
 
     let (s, v) = t
         .json(send_json(
@@ -247,8 +247,8 @@ async fn crud_filters_and_signals() {
 #[tokio::test]
 async fn secrets_are_redacted_for_non_superusers() {
     let t = TestApp::new("redact").await;
-    t.user("admin", "correct horse battery", true).await;
-    t.user("viewer", "correct horse battery", false).await;
+    t.user("admin", password(), true).await;
+    t.user("viewer", password(), false).await;
     let secret = sample_github_token();
     t.app
         .objects(SECRET_SCAN_RESULT)
@@ -267,7 +267,7 @@ async fn secrets_are_redacted_for_non_superusers() {
     let (s, v) = t
         .json(get(
             "/api/core/secret-scan-results/",
-            Some(&basic("viewer", "correct horse battery")),
+            Some(&basic("viewer", password())),
         ))
         .await;
     assert_eq!(s, StatusCode::OK);
@@ -278,7 +278,7 @@ async fn secrets_are_redacted_for_non_superusers() {
     let (_, v) = t
         .json(get(
             "/api/core/secret-scan-results/",
-            Some(&basic("admin", "correct horse battery")),
+            Some(&basic("admin", password())),
         ))
         .await;
     assert_eq!(v["results"][0]["secret_value"], secret.as_str());
@@ -288,7 +288,7 @@ async fn secrets_are_redacted_for_non_superusers() {
         .json(send_json(
             "POST",
             "/api/core/repo-owners/",
-            Some(&basic("viewer", "correct horse battery")),
+            Some(&basic("viewer", password())),
             &json!({"name": "x"}),
         ))
         .await;
@@ -299,7 +299,7 @@ async fn secrets_are_redacted_for_non_superusers() {
 #[tokio::test]
 async fn api_tokens_and_schema() {
     let t = TestApp::new("tokens").await;
-    let u = t.user("admin", "correct horse battery", true).await;
+    let u = t.user("admin", password(), true).await;
     let key = chitragupta::framework::auth::create_token(&t.app, u.id, "ci")
         .await
         .unwrap();
@@ -335,7 +335,7 @@ fn cookies(headers: &axum::http::HeaderMap) -> Vec<(String, String)> {
 #[tokio::test]
 async fn admin_login_and_changelist() {
     let t = TestApp::new("admin").await;
-    t.user("admin", "correct horse battery", true).await;
+    t.user("admin", password(), true).await;
 
     let (s, h, _) = t.request(get("/admin/", None)).await;
     assert_eq!(s, StatusCode::SEE_OTHER);
@@ -366,13 +366,13 @@ async fn admin_login_and_changelist() {
             )))
             .unwrap()
     };
-    let (s, _, _) = t.request(login("correct+horse+battery", "x")).await;
+    let (s, _, _) = t.request(login(password(), "x")).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "a wrong CSRF token is refused");
-    let (s, _, body) = t.request(login("nope", &csrf)).await;
+    let (s, _, body) = t.request(login(&password()[1..], &csrf)).await;
     assert_eq!(s, StatusCode::OK);
     assert!(String::from_utf8_lossy(&body).contains("correct username and password"));
 
-    let (s, h, _) = t.request(login("correct+horse+battery", &csrf)).await;
+    let (s, h, _) = t.request(login(password(), &csrf)).await;
     assert_eq!(s, StatusCode::SEE_OTHER);
     assert_eq!(h[header::LOCATION], "/admin/core/repo/");
     let session = cookies(&h)
@@ -444,7 +444,7 @@ async fn admin_login_and_changelist() {
 #[tokio::test]
 async fn admin_masks_secrets_for_non_superusers() {
     let t = TestApp::new("admin_secrets").await;
-    let staff = t.user("triager", "correct horse battery", false).await;
+    let staff = t.user("triager", password(), false).await;
     t.app
         .db
         .collection::<mongodb::bson::Document>("auth_user")
@@ -518,7 +518,7 @@ async fn admin_masks_secrets_for_non_superusers() {
 
 /// A staff member with these permissions, and their session cookie.
 async fn staff_cookie(t: &TestApp, name: &str, perms: &[&str]) -> (String, String) {
-    let staff = t.user(name, "correct horse battery", false).await;
+    let staff = t.user(name, password(), false).await;
     t.app
         .db
         .collection::<mongodb::bson::Document>("auth_user")
@@ -677,10 +677,10 @@ async fn admin_triage_actions() {
 #[tokio::test]
 async fn dashboard_stats_and_exports() {
     let t = TestApp::new("dashboard").await;
-    t.user("admin", "correct horse battery", true).await;
-    t.user("bob", "correct horse battery", false).await;
-    let admin = basic("admin", "correct horse battery");
-    let bob = basic("bob", "correct horse battery");
+    t.user("admin", password(), true).await;
+    t.user("bob", password(), false).await;
+    let admin = basic("admin", password());
+    let bob = basic("bob", password());
     let owner = t
         .app
         .objects(REPO_OWNER)
@@ -759,7 +759,7 @@ async fn dashboard_stats_and_exports() {
     assert_eq!(trend[29]["count"], 3, "today's findings are counted");
 
     // The page.
-    let staff = t.user("viewer", "correct horse battery", false).await;
+    let staff = t.user("viewer", password(), false).await;
     t.app
         .db
         .collection::<mongodb::bson::Document>("auth_user")
