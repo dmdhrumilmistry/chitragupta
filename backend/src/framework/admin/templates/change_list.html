@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="object-tools">{% if add_url %}<a href="{{ add_url }}" class="addlink">Add {{ verbose_name }}</a>{% endif %}</div>
+<div class="object-tools"><a href="{{ export_url }}" class="exportlink">Export CSV</a>{% if add_url %}<a href="{{ add_url }}" class="addlink">Add {{ verbose_name }}</a>{% endif %}</div>
 <div class="changelist {% if filters %}filtered{% endif %}">
   <div class="results-area">
     {% if search_enabled %}
@@ -13,33 +13,33 @@
     {% endif %}
     <form method="post">
       <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
-      {% if can_delete %}
+      {% if actions %}
       <div class="actions">
-        <label>Action: <select name="action"><option value="">---------</option><option value="delete_selected">Delete selected {{ verbose_name_plural }}</option></select></label>
+        <label>Action: <select name="action"><option value="">---------</option>{% for a in actions %}<option value="{{ a.name }}">{{ a.label }}</option>{% endfor %}</select></label>
         <button type="submit" name="index" value="0">Go</button>
         <span class="small">{{ rows|length }} of {{ count }} selected on this page when checked</span>
       </div>
       {% endif %}
-      <table id="result_list">
+      <div class="table-scroll"><table id="result_list">
         <thead><tr>
-          {% if can_delete %}<th class="action-checkbox"><input type="checkbox" id="toggle" onclick="for (const c of document.querySelectorAll('.action-select')) c.checked = this.checked"></th>{% endif %}
-          {% for c in columns %}<th>{% if c.sort_url %}<a href="{{ c.sort_url }}">{{ c.label }}{% if c.sorted == "asc" %} ▲{% elif c.sorted == "desc" %} ▼{% endif %}</a>{% else %}{{ c.label }}{% endif %}</th>{% endfor %}
+          {% if actions %}<th class="action-checkbox"><input type="checkbox" id="toggle" onclick="for (const c of document.querySelectorAll('.action-select')) c.checked = this.checked"></th>{% endif %}
+          {% for c in columns %}<th class="{{ 'num' if c.num }}">{% if c.sort_url %}<a href="{{ c.sort_url }}">{{ c.label }}{% if c.sorted == "asc" %} ▲{% elif c.sorted == "desc" %} ▼{% endif %}</a>{% else %}{{ c.label }}{% endif %}</th>{% endfor %}
         </tr></thead>
         <tbody>
         {% for r in rows %}
           <tr>
-            {% if can_delete %}<td class="action-checkbox"><input type="checkbox" name="_selected_action" value="{{ r.id }}" class="action-select"></td>{% endif %}
+            {% if actions %}<td class="action-checkbox"><input type="checkbox" name="_selected_action" value="{{ r.id }}" class="action-select"></td>{% endif %}
             {% for cell in r.cells %}
               {% if loop.first %}<th><a href="{{ r.url }}">{{ cell.text }}</a></th>
               {% elif cell.bool is not none %}<td><span class="bool {{ 'yes' if cell.bool else 'no' }}">{{ 'Yes' if cell.bool else 'No' }}</span></td>
-              {% else %}<td title="{{ cell.title }}">{{ cell.text }}</td>{% endif %}
+              {% else %}<td title="{{ cell.title }}" class="{{ 'num' if columns[loop.index0].num }}{{ 'date' if columns[loop.index0].date }}">{{ cell.text }}</td>{% endif %}
             {% endfor %}
           </tr>
         {% else %}
           <tr><td colspan="{{ columns|length + 1 }}">No {{ verbose_name_plural }} found.</td></tr>
         {% endfor %}
         </tbody>
-      </table>
+      </table></div>
     </form>
     <p class="paginator">
       {% for p in pages %}{% if p.current %}<span class="this-page">{{ p.label }}</span>{% elif p.url %}<a href="{{ p.url }}">{{ p.label }}</a>{% else %}…{% endif %} {% endfor %}
@@ -49,9 +49,10 @@
   {% if filters %}
   <aside id="changelist-filter">
     <h2>Filter</h2>
+    {% if clear_filters_url %}<p class="clear-filters"><a href="{{ clear_filters_url }}">✖ Clear all filters</a></p>{% endif %}
     {% for f in filters %}
-      <h3>By {{ f.title }}</h3>
-      <ul>{% for c in f.choices %}<li class="{{ 'selected' if c.selected }}"><a href="{{ c.url }}">{{ c.label }}</a></li>{% endfor %}</ul>
+      <h3 class="{{ 'active' if f.active }}">By {{ f.title }}</h3>
+      <ul>{% for c in f.choices %}<li class="{{ 'selected' if c.selected }}{{ ' none' if c.count == 0 }}"><a href="{{ c.url }}">{{ c.label }}</a>{% if c.count is not none %} <span class="facet">{{ c.count }}</span>{% endif %}</li>{% endfor %}</ul>
     {% endfor %}
   </aside>
   {% endif %}

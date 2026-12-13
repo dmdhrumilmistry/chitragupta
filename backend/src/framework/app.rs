@@ -19,6 +19,14 @@ use crate::settings::Settings;
 #[derive(Clone)]
 pub struct App(Arc<AppInner>);
 
+/// A named set of permissions offered when managing a user.
+#[derive(Debug, Clone)]
+pub struct Role {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub permissions: Vec<&'static str>,
+}
+
 pub struct AppInner {
     pub settings: Settings,
     pub client: Client,
@@ -29,6 +37,9 @@ pub struct AppInner {
     pub queue: TaskQueue,
     pub tasks: TaskRegistry,
     pub templates: minijinja::Environment<'static>,
+    /// Extra admin pages linked from the header and the index: (label, url).
+    pub admin_links: Vec<(&'static str, &'static str)>,
+    pub roles: Vec<Role>,
     extensions: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
 }
 
@@ -44,6 +55,10 @@ pub struct AppBuilder {
     pub registry: Registry,
     pub signals: Signals,
     pub tasks: TaskRegistry,
+    /// Templates added to the admin's (name, source); they can extend `base.html`.
+    pub templates: Vec<(&'static str, &'static str)>,
+    pub admin_links: Vec<(&'static str, &'static str)>,
+    pub roles: Vec<Role>,
     extensions: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
     /// Use the in-process cache and queue even if Redis URLs are set (tests).
     local_services: bool,
@@ -56,6 +71,9 @@ impl AppBuilder {
             registry: Registry::default(),
             signals: Signals::default(),
             tasks: TaskRegistry::default(),
+            templates: Vec::new(),
+            admin_links: Vec::new(),
+            roles: Vec::new(),
             extensions: HashMap::new(),
             local_services: false,
         };
@@ -74,6 +92,30 @@ impl AppBuilder {
 
     pub fn extension<T: Any + Send + Sync>(&mut self, value: T) {
         self.extensions.insert(TypeId::of::<T>(), Arc::new(value));
+    }
+
+    /// Add a template to the admin's environment.
+    pub fn template(&mut self, name: &'static str, source: &'static str) {
+        self.templates.push((name, source));
+    }
+
+    /// Link an extra admin page (for staff) from the header and the index.
+    pub fn admin_link(&mut self, label: &'static str, url: &'static str) {
+        self.admin_links.push((label, url));
+    }
+
+    /// Offer a role (a permission preset) on the user permissions page.
+    pub fn role(
+        &mut self,
+        name: &'static str,
+        description: &'static str,
+        permissions: &[&'static str],
+    ) {
+        self.roles.push(Role {
+            name,
+            description,
+            permissions: permissions.to_vec(),
+        });
     }
 
     pub fn local_services(mut self) -> Self {
@@ -105,7 +147,9 @@ impl AppBuilder {
             _ => TaskQueue::memory(),
         };
         Ok(App(Arc::new(AppInner {
-            templates: super::admin::templates()?,
+            templates: super::admin::templates_with(&self.templates)?,
+            admin_links: self.admin_links,
+            roles: self.roles,
             settings: self.settings,
             client,
             db,

@@ -7,10 +7,11 @@ pub mod api;
 pub mod app;
 pub mod auth;
 pub mod cache;
+pub mod export;
 pub mod middleware;
 pub mod orm;
 pub mod server;
 pub mod signals;
 pub mod tasks;
 
-pub use app::{App, AppBuilder};
+pub use app::{App, AppBuilder, Role};

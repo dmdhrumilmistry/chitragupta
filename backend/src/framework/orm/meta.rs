@@ -248,6 +248,9 @@ impl Field {
     }
 }
 
+/// Extra links on an object's change page: (label, url).
+pub type LinksFn = fn(&Document) -> Vec<(String, String)>;
+
 /// Options of the model's page in the admin site (Django's `ModelAdmin`).
 #[derive(Debug, Clone, Default)]
 pub struct AdminOptions {
@@ -262,6 +265,61 @@ pub struct AdminOptions {
     pub hidden: bool,
     /// Objects cannot be created from the admin.
     pub no_add: bool,
+    /// Bulk actions of the change list, besides "Delete selected".
+    pub actions: Vec<AdminAction>,
+    /// Links shown on an object's page: (label, url).
+    pub links: Option<LinksFn>,
+}
+
+/// What an admin action receives.
+pub struct ActionRequest {
+    pub app: crate::framework::App,
+    /// The selected objects.
+    pub ids: Vec<mongodb::bson::oid::ObjectId>,
+    /// Who ran the action.
+    pub username: String,
+}
+
+pub type ActionFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send>>;
+
+/// A bulk action of the change list (Django's `ModelAdmin.actions`). `run`
+/// returns the message shown to the user.
+#[derive(Clone)]
+pub struct AdminAction {
+    pub name: &'static str,
+    pub label: &'static str,
+    /// Model permission needed (`change`, `delete`, ...).
+    pub permission: &'static str,
+    pub run: Arc<dyn Fn(ActionRequest) -> ActionFuture + Send + Sync>,
+}
+
+impl AdminAction {
+    pub fn new<F, Fut>(name: &'static str, label: &'static str, run: F) -> Self
+    where
+        F: Fn(ActionRequest) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = anyhow::Result<String>> + Send + 'static,
+    {
+        Self {
+            name,
+            label,
+            permission: "change",
+            run: Arc::new(move |r| Box::pin(run(r))),
+        }
+    }
+
+    pub fn permission(mut self, p: &'static str) -> Self {
+        self.permission = p;
+        self
+    }
+}
+
+impl std::fmt::Debug for AdminAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminAction")
+            .field("name", &self.name)
+            .finish()
+    }
 }
 
 /// Options of the model's REST endpoints (DRF `ModelViewSet`).

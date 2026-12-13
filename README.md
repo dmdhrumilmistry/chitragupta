@@ -3,8 +3,11 @@
 Chitragupta is a vulnerability management and analysis tool for the code an
 organization owns. It syncs owners and repositories from GitHub, scans every
 repository's history for leaked secrets with
-[Kubera](https://github.com/dmdhrumilmistry/kubera), and imports Dependabot
-alerts as vulnerabilities, all browsable in an admin site and a REST API.
+[Kubera](https://github.com/dmdhrumilmistry/kubera), imports what GitHub
+already knows (Dependabot, code scanning and secret scanning alerts), and
+keeps the findings triaged: live secrets are re-checked, rotated ones are
+closed, and new ones are announced in Slack or to a webhook. Everything is
+browsable in an admin site, a security overview and a REST API.
 
 The backend is a single Rust binary: a web server, a background task worker
 and a task scheduler, on MongoDB and Redis.
@@ -17,10 +20,47 @@ and a task scheduler, on MongoDB and Redis.
   tags. Scans are incremental: a repository's ref tips are recorded after each
   scan, so the next scan reads only new commits. Optional verification asks
   each platform whether a found secret is live.
-- **Dependabot alerts** imported as vulnerabilities with severity, CVSS, CVE
-  and CWE ids, and fixed versions. States set during triage
-  (`false_positive`, `accepted_risk`, ...) survive later imports.
-- **Admin site** at `/admin/`: lists with search, filters and pagination,
+- **GitHub alerts**: Dependabot alerts (severity, CVSS, CVE and CWE ids,
+  fixed versions) and code scanning alerts (CodeQL and other tools) become
+  vulnerabilities; secret scanning alerts become secret scan results with
+  `source = github`. States set during triage (`false_positive`,
+  `accepted_risk`, ...) survive later imports. Code and secret scanning need
+  GitHub Advanced Security (or a public repository); repositories without
+  it are skipped.
+- **Triage**: bulk actions in the admin (mark false positive, rotated,
+  accepted risk, in progress, reopen, re-verify) record who triaged what.
+  Every night the open secrets are verified again: a secret that was live and
+  is now rejected is closed as rotated, one that has become live is announced.
+- **Alerts**: new findings at or above `ALERT_MIN_SEVERITY` go to a Slack
+  incoming webhook and/or a JSON webhook signed with HMAC-SHA256
+  (`X-Chitragupta-Signature: sha256=<hex>`). Secret values are never sent,
+  only a redacted form.
+- **Repository risk**: every repository carries its counts of live and open
+  secrets and of open and critical/high vulnerabilities, so the repository
+  list sorts by risk or by last scan. The counts are refreshed after every
+  scan, import and triage action, and every night. From the list, queue a
+  scan, import GitHub alerts or recount the chosen repositories; a
+  repository's page links to its open secrets, open vulnerabilities and
+  GitHub.
+- **Security overview** at `/admin/dashboard/`: scan coverage and stale
+  repositories, open and live secrets, new and rotated secrets, open
+  vulnerabilities by severity, the riskiest repositories and detectors, the
+  latest scans, and trends over 7, 30 or 90 days (`?days=`); the same
+  numbers as JSON at `/api/core/stats/?days=`. Every number links to the
+  list it counts.
+- **Users and permissions**: each user has a permissions page
+  (`/admin/auth/user/<id>/permissions/`) with a grid of view, add, change and
+  delete permissions per model, "everything in app" (`core.*`), the right to
+  queue tasks, and the built-in roles Viewer, Triager and Operator. Users can
+  be activated and deactivated in bulk. Staff can grant only permissions they
+  hold themselves; only superusers can make or edit superusers; nobody can
+  remove their own active, staff or superuser status.
+- **Exports**: every API list downloads as CSV or JSON at
+  `<list>/export/?format=csv|json`, with the list's filters, search,
+  ordering and redaction; every admin change list has an "Export CSV" link.
+- **Admin site** at `/admin/`: lists with search, filters with counts
+  (date filters: today, past 7, 30 or 90 days, this month or year, older
+  than 90 days, no date), sortable columns and pagination,
   add/change/delete forms with validation, bulk delete with a cascade preview,
   users and API tokens, and a task page to queue tasks and read their results.
 - **REST API** at `/api/core/`: list, create, retrieve, update and delete for
@@ -104,6 +144,13 @@ number of workers can share one Redis queue.
 | `sync_org_repos` | | 00:00 daily |
 | `fetch_dependabot_alerts` | `asset_pk` | |
 | `sync_dependabot_alerts` | `organization_only=true` | 02:00 daily |
+| `fetch_code_scanning_alerts` | `asset_pk` | |
+| `sync_code_scanning_alerts` | `organization_only=true` | 02:15 daily |
+| `fetch_secret_scanning_alerts` | `repo_pk` | |
+| `sync_secret_scanning_alerts` | `organization_only=true` | 02:30 daily |
+| `verify_secrets` | `ids`, `concurrency=10` | |
+| `reverify_open_secrets` | `limit=5000`, `concurrency=10` | 03:00 daily |
+| `refresh_repo_stats` | | 04:00 daily |
 
 Change or disable a schedule entry with `SCHEDULE_<ENTRY>=<cron>|off`, for
 example `SCHEDULE_SYNC_DEPENDABOT_ALERTS=off`.
@@ -123,8 +170,17 @@ curl -H "Authorization: Token $TOKEN" -H 'Content-Type: application/json' \
      http://localhost:8000/api/core/trigger-task/
 ```
 
+```bash
+# Live, untriaged secrets as CSV (masked unless you are a superuser).
+curl -H "Authorization: Token $TOKEN" -o live.csv \
+     'http://localhost:8000/api/core/secret-scan-results/export/?format=csv&is_verified=true&is_rotated=false&is_false_positive=false'
+# The overview's numbers (needs view permission on secrets and vulnerabilities).
+curl -H "Authorization: Token $TOKEN" http://localhost:8000/api/core/stats/
+```
+
 Endpoints: `repo-owners/`, `repos/`, `assets/`, `secret-scan-results/`,
-`vulnerabilities/`, `trigger-task/`, `tasks/`, `tasks/<id>/`, `schema.json`.
+`vulnerabilities/` (each with `export/`), `stats/`, `trigger-task/`,
+`tasks/`, `tasks/<id>/`, `schema.json`.
 
 ## Configuration
 
@@ -143,7 +199,15 @@ all. The main ones:
 | `GITHUB_TOKEN` | | Instead of a GitHub App |
 | `SCAN_VERIFY` | `true` | Check whether found secrets are live |
 | `KUBERA_TEMPLATES`, `KUBERA_DETECTORS`, `KUBERA_EXCLUDE_DETECTORS`, `SCAN_EXCLUDE_PATHS` | | Detector selection |
+| `ALERT_SLACK_WEBHOOK_URL`, `ALERT_WEBHOOK_URL`, `ALERT_WEBHOOK_SECRET` | | Where new findings are announced |
+| `ALERT_MIN_SEVERITY` | `high` | `info`, `low`, `medium`, `high` or `critical` |
+| `ALERT_SECRETS` | `live` | Which new secrets to announce: `live`, `all` or `off` |
 | `WORKER_CONCURRENCY`, `TASK_TIME_LIMIT` | `4`, `1800` | |
+
+The GitHub App needs read access to *Metadata*, *Contents*, *Members*
+(organization), *Dependabot alerts*, *Code scanning alerts* and *Secret
+scanning alerts*. A personal access token needs the matching scopes (`repo`,
+`read:org`, `security_events`).
 
 ## Development
 
@@ -153,8 +217,19 @@ make test    # needs MongoDB on 127.0.0.1:27017 and Redis on 6379
 make lint
 ```
 
+## Roles
+
+| Role | Permissions |
+| --- | --- |
+| Viewer | view owners, repositories, assets, secrets and vulnerabilities |
+| Triager | Viewer, and change secrets and vulnerabilities (triage, re-verify) |
+| Operator | everything in the core app (`core.*`) and queueing tasks (`framework.run_task`) |
+
+Applying a role replaces the user's permissions and gives staff status.
+Pick "Custom" on the permissions page to set them one by one.
+
 ## Roadmap
 
 - More security tools: SAST and DAST.
-- Dashboards and reporting.
-- Alerting on new live secrets and critical vulnerabilities.
+- GitLab and Bitbucket sources.
+- Revoking leaked secrets where the platform allows it.

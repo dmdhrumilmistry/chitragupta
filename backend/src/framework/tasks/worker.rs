@@ -23,13 +23,22 @@ pub async fn run_now(app: &App, task: &str, kwargs: Kwargs) -> anyhow::Result<Va
         .tasks
         .bind(task, &[], &kwargs)
         .map_err(|e| anyhow::anyhow!(e))?;
-    match tokio::time::timeout(
-        app.settings.task_time_limit,
-        (def.handler)(app.clone(), kwargs),
-    )
-    .await
-    {
-        Ok(r) => r,
+    // A panicking task fails like any other (its record is saved, its
+    // message acknowledged and its locks released).
+    let run = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe((def.handler)(
+        app.clone(),
+        kwargs,
+    )));
+    match tokio::time::timeout(app.settings.task_time_limit, run).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(panic)) => {
+            let msg = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".into());
+            anyhow::bail!("task panicked: {msg}")
+        }
         Err(_) => anyhow::bail!(
             "task exceeded the time limit of {}s",
             app.settings.task_time_limit.as_secs()

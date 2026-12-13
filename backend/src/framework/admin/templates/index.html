@@ -18,6 +18,12 @@
 {% endfor %}
 </div>
 <aside class="side">
+  {% if admin_links %}
+  <div class="module">
+    <h2>Reports</h2>
+    <ul class="tasklist">{% for l in admin_links %}<li><a href="{{ l.url }}">{{ l.label }}</a></li>{% endfor %}</ul>
+  </div>
+  {% endif %}
   <div class="module">
     <h2>Task queue</h2>
     <p>{{ queue.pending }} waiting{% if queue.memory %} (in-process queue){% endif %}.</p>

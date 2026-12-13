@@ -5,6 +5,7 @@
 //! creation, and a task monitor (what Flower showed).
 
 mod forms;
+mod users;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -20,7 +21,8 @@ use serde_json::{Value, json};
 
 use super::app::App;
 use super::auth::{self, Identity, User, hashers, session};
-use super::orm::meta::{FieldKind, ModelMeta};
+use super::export;
+use super::orm::meta::{ActionRequest, FieldKind, ModelMeta};
 use super::orm::value::display_value;
 use super::orm::{FindOptions, Objects, OrmError, query};
 
@@ -29,6 +31,13 @@ pub const SITE_TITLE: &str = "Chitragupta Login";
 pub const RUN_TASK_PERM: &str = "framework.run_task";
 
 pub fn templates() -> anyhow::Result<minijinja::Environment<'static>> {
+    templates_with(&[])
+}
+
+/// The admin's templates and the apps' own.
+pub fn templates_with(
+    extra: &[(&'static str, &'static str)],
+) -> anyhow::Result<minijinja::Environment<'static>> {
     let mut env = minijinja::Environment::new();
     env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
     for (name, src) in [
@@ -52,6 +61,10 @@ pub fn templates() -> anyhow::Result<minijinja::Environment<'static>> {
             include_str!("templates/password_change.html"),
         ),
         ("notice.html", include_str!("templates/notice.html")),
+        (
+            "user_permissions.html",
+            include_str!("templates/user_permissions.html"),
+        ),
         ("tasks.html", include_str!("templates/tasks.html")),
         (
             "task_detail.html",
@@ -60,6 +73,12 @@ pub fn templates() -> anyhow::Result<minijinja::Environment<'static>> {
     ] {
         env.add_template(name, src)?;
     }
+    for (name, src) in extra {
+        env.add_template(name, src)?;
+    }
+    env.add_filter("urlencode", |s: String| -> String {
+        url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+    });
     env.add_filter("pluralize", |n: minijinja::Value| -> String {
         let n = n
             .len()
@@ -89,6 +108,7 @@ pub fn routes() -> Router<App> {
             get(changelist).post(changelist_action),
         )
         .route("/admin/{app}/{model}/add/", get(add_form).post(add_save))
+        .route("/admin/{app}/{model}/export/", get(changelist_export))
         .route(
             "/admin/{app}/{model}/{id}/change/",
             get(change_form).post(change_save),
@@ -96,6 +116,10 @@ pub fn routes() -> Router<App> {
         .route(
             "/admin/{app}/{model}/{id}/delete/",
             get(delete_form).post(delete_confirm),
+        )
+        .route(
+            "/admin/{app}/{model}/{id}/permissions/",
+            get(users::permissions_form).post(users::permissions_save),
         )
         .route(
             "/admin/{app}/{model}/{id}/password/",
@@ -202,6 +226,16 @@ impl Ctx {
             json!({"username": self.user.username, "is_staff": self.user.is_staff}),
         );
         o.insert("csrf_token".into(), json!(self.csrf));
+        o.insert(
+            "admin_links".into(),
+            json!(
+                self.app
+                    .admin_links
+                    .iter()
+                    .map(|(label, url)| json!({"label": label, "url": url}))
+                    .collect::<Vec<_>>()
+            ),
+        );
         let mut res = render(&self.app, template, ctx);
         if self.new_csrf {
             res.headers_mut().append(
@@ -260,6 +294,13 @@ impl Form {
     }
     pub fn has(&self, k: &str) -> bool {
         self.0.iter().any(|(key, _)| key == k)
+    }
+    /// Replace every value of `k` (`None`: remove it).
+    pub fn set(&mut self, k: &str, v: Option<&str>) {
+        self.0.retain(|(key, _)| key != k);
+        if let Some(v) = v {
+            self.0.push((k.to_string(), v.to_string()));
+        }
     }
 }
 
@@ -594,6 +635,17 @@ fn qs(params: &[(String, String)], set: &[(&str, Option<&str>)]) -> String {
     }
 }
 
+/// The date filters of the sidebar: (`__range` value, label).
+const DATE_PRESETS: &[(&str, &str)] = &[
+    ("today", "Today"),
+    ("7d", "Past 7 days"),
+    ("30d", "Past 30 days"),
+    ("90d", "Past 90 days"),
+    ("month", "This month"),
+    ("year", "This year"),
+    ("older90", "Over 90 days ago"),
+];
+
 fn date_range(
     key: &str,
 ) -> Option<(
@@ -608,6 +660,12 @@ fn date_range(
     Some(match key {
         "today" => (today, Some(today + Duration::days(1))),
         "7d" => (today - Duration::days(7), Some(today + Duration::days(1))),
+        "30d" => (today - Duration::days(30), Some(today + Duration::days(1))),
+        "90d" => (today - Duration::days(90), Some(today + Duration::days(1))),
+        "older90" => (
+            Utc.with_ymd_and_hms(1970, 1, 1, 0, 0, 0).single()?,
+            Some(today - Duration::days(90)),
+        ),
         "month" => (
             Utc.with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
                 .single()?,
@@ -661,9 +719,52 @@ async fn changelist_filter(
     Ok(query::and(parts))
 }
 
-/// Sidebar filters: choices for every `list_filter` entry.
+/// How many objects each value of `column` has among those `base` selects
+/// (Django's facets). Values are keyed as the filter writes them.
+async fn facet_counts(
+    objects: &Objects,
+    base: Document,
+    column: &str,
+    limit: i64,
+) -> Vec<(String, Bson, u64)> {
+    let pipeline = vec![
+        doc! {"$match": base},
+        doc! {"$group": {"_id": format!("${column}"), "n": {"$sum": 1}}},
+        doc! {"$sort": {"n": -1, "_id": 1}},
+        doc! {"$limit": limit},
+    ];
+    let Ok(cursor) = objects.collection().aggregate(pipeline).await else {
+        return vec![];
+    };
+    let rows: Vec<Document> = futures::TryStreamExt::try_collect(cursor)
+        .await
+        .unwrap_or_default();
+    rows.into_iter()
+        .filter_map(|d| {
+            let n = match d.get("n") {
+                Some(Bson::Int32(n)) => *n as u64,
+                Some(Bson::Int64(n)) => *n as u64,
+                _ => 0,
+            };
+            let v = d.get("_id")?.clone();
+            let key = match &v {
+                Bson::String(s) => s.clone(),
+                Bson::ObjectId(o) => o.to_hex(),
+                Bson::Boolean(b) => b.to_string(),
+                Bson::Int32(i) => i.to_string(),
+                Bson::Int64(i) => i.to_string(),
+                _ => return None,
+            };
+            Some((key, v, n))
+        })
+        .collect()
+}
+
+/// Sidebar filters: choices for every `list_filter` entry, with how many
+/// objects each choice would show given the other filters and the search.
 async fn sidebar(app: &App, meta: &Arc<ModelMeta>, params: &[(String, String)]) -> Vec<Value> {
     let mut out = Vec::new();
+    let objects = Objects::new(app.clone(), meta.clone());
     for path in &meta.admin.list_filter {
         let Ok(chain) = app.registry.resolve_lookup(meta, path) else {
             continue;
@@ -681,86 +782,230 @@ async fn sidebar(app: &App, meta: &Arc<ModelMeta>, params: &[(String, String)]) 
             .iter()
             .find(|(k, _)| *k == format!("{path}__range"))
             .map(|(_, v)| v.as_str());
-        let clear: Vec<(&str, Option<&str>)> = vec![(path, None), ("p", None)];
         let isnull_key = format!("{path}__isnull");
         let range_key = format!("{path}__range");
-        let mut base_clear = clear.clone();
+        // Facets count on the model's own fields only (not across relations).
+        let direct = !path.contains("__");
+        let others: Vec<(String, String)> = params
+            .iter()
+            .filter(|(k, _)| k != path && *k != isnull_key && *k != range_key)
+            .cloned()
+            .collect();
+        let base = if direct {
+            changelist_filter(app, meta, &others).await.ok()
+        } else {
+            None
+        };
+        let counts: HashMap<String, u64> = match (&base, &f.kind) {
+            (Some(b), FieldKind::Bool) => {
+                let yes = query::and(vec![b.clone(), doc! {f.column: true}]);
+                let no = query::and(vec![b.clone(), doc! {f.column: {"$ne": true}}]);
+                HashMap::from([
+                    ("true".into(), objects.count(yes).await.unwrap_or(0)),
+                    ("false".into(), objects.count(no).await.unwrap_or(0)),
+                ])
+            }
+            (Some(b), FieldKind::DateTime) => {
+                let mut m = HashMap::new();
+                for k in DATE_PRESETS.iter().map(|(k, _)| *k) {
+                    if let Some((since, until)) = date_range(k) {
+                        let mut cond = doc! {"$gte": mongodb::bson::DateTime::from_chrono(since)};
+                        if let Some(u) = until {
+                            cond.insert("$lt", mongodb::bson::DateTime::from_chrono(u));
+                        }
+                        let q = query::and(vec![b.clone(), doc! {f.column: cond}]);
+                        m.insert(k.to_string(), objects.count(q).await.unwrap_or(0));
+                    }
+                }
+                let empty = query::and(vec![b.clone(), doc! {f.column: {"$type": "null"}}]);
+                let missing = query::and(vec![b.clone(), doc! {f.column: {"$exists": false}}]);
+                m.insert(
+                    "True".into(),
+                    objects.count(empty).await.unwrap_or(0)
+                        + objects.count(missing).await.unwrap_or(0),
+                );
+                m
+            }
+            (Some(b), _) => facet_counts(&objects, b.clone(), f.column, 200)
+                .await
+                .into_iter()
+                .map(|(k, _, n)| (k, n))
+                .collect(),
+            (None, _) => HashMap::new(),
+        };
+        let mut base_clear: Vec<(&str, Option<&str>)> = vec![(path, None), ("p", None)];
         base_clear.push((isnull_key.as_str(), None));
         base_clear.push((range_key.as_str(), None));
+        let all_selected = current.is_none() && isnull.is_none() && range.is_none();
         let mut choices = vec![json!({
             "label": "All",
             "url": qs(params, &base_clear),
-            "selected": current.is_none() && isnull.is_none() && range.is_none(),
+            "selected": all_selected,
+            "count": null,
         })];
-        let mut opt = |label: String, key: &str, value: &str, selected: bool| {
+        let mut opt = |label: String,
+                       key: &str,
+                       value: &str,
+                       selected: bool,
+                       count: Option<u64>| {
             let mut set = base_clear.clone();
             set.retain(|(k, _)| *k != key);
             set.push((key, Some(value)));
-            choices.push(json!({"label": label, "url": qs(params, &set), "selected": selected}));
+            choices.push(json!({"label": label, "url": qs(params, &set), "selected": selected, "count": count}));
+        };
+        // Counted (the filter is on the model's own field): a value no
+        // object has shows 0, rather than no count.
+        let counted = base.is_some();
+        let c = |k: &str| counted.then(|| counts.get(k).copied().unwrap_or(0));
+        let empty_count = match (&base, f.null && !matches!(f.kind, FieldKind::DateTime)) {
+            (Some(b), true) => {
+                let q = query::and(vec![b.clone(), doc! {f.column: Bson::Null}]);
+                Some(objects.count(q).await.unwrap_or(0))
+            }
+            _ => None,
         };
         match &f.kind {
             FieldKind::Bool => {
-                opt("Yes".into(), path, "true", current == Some("true"));
-                opt("No".into(), path, "false", current == Some("false"));
+                opt(
+                    "Yes".into(),
+                    path,
+                    "true",
+                    current == Some("true"),
+                    c("true"),
+                );
+                opt(
+                    "No".into(),
+                    path,
+                    "false",
+                    current == Some("false"),
+                    c("false"),
+                );
             }
             FieldKind::DateTime => {
-                for (k, l) in [
-                    ("today", "Today"),
-                    ("7d", "Past 7 days"),
-                    ("month", "This month"),
-                    ("year", "This year"),
-                ] {
-                    opt(l.into(), &range_key, k, range == Some(k));
+                for (k, l) in DATE_PRESETS {
+                    opt(l.to_string(), &range_key, k, range == Some(*k), c(k));
+                }
+                if f.null {
+                    opt(
+                        "No date".into(),
+                        &isnull_key,
+                        "True",
+                        isnull == Some("True"),
+                        c("True"),
+                    );
                 }
             }
             FieldKind::ForeignKey { to, .. } => {
                 let rel = app.registry.get(to).unwrap().clone();
-                let docs = Objects::new(app.clone(), rel.clone())
-                    .find(
-                        Document::new(),
-                        FindOptions {
-                            limit: Some(100),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .unwrap_or_default();
+                // The related objects in use first (by count), else the first 100.
+                let ids: Vec<Bson> = if counts.is_empty() {
+                    vec![]
+                } else {
+                    let mut by_n: Vec<(&String, &u64)> = counts.iter().collect();
+                    by_n.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+                    by_n.iter()
+                        .filter_map(|(k, _)| ObjectId::parse_str(k).ok())
+                        .take(100)
+                        .map(Bson::ObjectId)
+                        .collect()
+                };
+                let rel_objects = Objects::new(app.clone(), rel.clone());
+                let mut docs = if ids.is_empty() {
+                    rel_objects
+                        .find(
+                            Document::new(),
+                            FindOptions {
+                                limit: Some(100),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    rel_objects
+                        .all(doc! {"_id": {"$in": ids}})
+                        .await
+                        .unwrap_or_default()
+                };
+                if !counts.is_empty() {
+                    docs.sort_by_key(|d| {
+                        let hex = d
+                            .get_object_id("_id")
+                            .map(|i| i.to_hex())
+                            .unwrap_or_default();
+                        std::cmp::Reverse(counts.get(&hex).copied().unwrap_or(0))
+                    });
+                }
                 for d in docs {
                     let Ok(id) = d.get_object_id("_id") else {
                         continue;
                     };
                     let hex = id.to_hex();
-                    opt(rel.str_of(&d), path, &hex, current == Some(hex.as_str()));
+                    opt(
+                        rel.str_of(&d),
+                        path,
+                        &hex,
+                        current == Some(hex.as_str()),
+                        c(&hex),
+                    );
                 }
             }
             _ if f.choices.is_some() => {
                 for (v, l) in f.choices.unwrap() {
-                    opt(l.to_string(), path, v, current == Some(*v));
+                    opt(l.to_string(), path, v, current == Some(*v), c(v));
                 }
             }
             _ => {
-                let values = Objects::new(app.clone(), target_meta.clone())
-                    .collection()
-                    .distinct(f.column, Document::new())
-                    .await
-                    .unwrap_or_default();
-                for v in values.iter().take(50) {
-                    let s = match v {
-                        Bson::String(s) if !s.is_empty() => s.clone(),
-                        Bson::Int32(n) => n.to_string(),
-                        Bson::Int64(n) => n.to_string(),
-                        _ => continue,
-                    };
-                    opt(truncate(&s, 60), path, &s, current == Some(s.as_str()));
+                // Free values: the most common ones.
+                let values: Vec<String> = if direct {
+                    let mut v: Vec<(&String, &u64)> = counts.iter().collect();
+                    v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+                    v.into_iter()
+                        .map(|(k, _)| k.clone())
+                        .filter(|k| !k.is_empty())
+                        .take(50)
+                        .collect()
+                } else {
+                    Objects::new(app.clone(), target_meta.clone())
+                        .collection()
+                        .distinct(f.column, Document::new())
+                        .await
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(|v| match v {
+                            Bson::String(s) if !s.is_empty() => Some(s.clone()),
+                            Bson::Int32(n) => Some(n.to_string()),
+                            Bson::Int64(n) => Some(n.to_string()),
+                            _ => None,
+                        })
+                        .take(50)
+                        .collect()
+                };
+                for s in values {
+                    opt(
+                        truncate(&s, 60),
+                        path,
+                        &s,
+                        current == Some(s.as_str()),
+                        c(&s),
+                    );
                 }
             }
         }
         if f.null && !matches!(f.kind, FieldKind::DateTime) {
-            opt("Empty".into(), &isnull_key, "True", isnull == Some("True"));
+            opt(
+                "Empty".into(),
+                &isnull_key,
+                "True",
+                isnull == Some("True"),
+                empty_count,
+            );
         }
-        out.push(
-            json!({"title": column_label(app, meta, path).to_lowercase(), "choices": choices}),
-        );
+        out.push(json!({
+            "title": column_label(app, meta, path).to_lowercase(),
+            "choices": choices,
+            "active": !all_selected,
+        }));
     }
     out
 }
@@ -861,10 +1106,19 @@ async fn changelist(
             } else {
                 p.to_string()
             };
+            let kind = app
+                .registry
+                .resolve_lookup(&meta, p)
+                .ok()
+                .and_then(|c| c.last().map(|(_, f)| f.kind.clone()));
+            let num = matches!(kind, Some(FieldKind::Int | FieldKind::Float));
+            let date = matches!(kind, Some(FieldKind::DateTime));
             json!({
                 "label": column_label(&app, &meta, p),
                 "sort_url": sortable.then(|| qs(&params, &[("o", Some(&next)), ("p", None)])),
                 "sorted": sorted,
+                "num": num,
+                "date": date,
             })
         })
         .collect();
@@ -894,6 +1148,22 @@ async fn changelist(
         .cloned()
         .collect();
     let filters = sidebar(&app, &meta, &params).await;
+    let filtered = params
+        .iter()
+        .any(|(k, _)| !["q", "p", "o"].contains(&k.as_str()));
+    let mut actions: Vec<Value> = meta
+        .admin
+        .actions
+        .iter()
+        .filter(|a| ctx.can(&meta, a.permission))
+        .map(|a| json!({"name": a.name, "label": a.label}))
+        .collect();
+    if ctx.can(&meta, "delete") {
+        actions.push(json!({
+            "name": "delete_selected",
+            "label": format!("Delete selected {}", meta.verbose_name_plural),
+        }));
+    }
     Ok(ctx
         .render(
             "change_list.html",
@@ -906,6 +1176,16 @@ async fn changelist(
                 "add_url": (ctx.can(&meta, "add") && !meta.admin.no_add)
                     .then(|| format!("{}add/", list_url(&meta))),
                 "can_delete": ctx.can(&meta, "delete"),
+                "actions": actions,
+                "export_url": format!("{}export/{}", list_url(&meta), qs(&params, &[("p", None)])),
+                "clear_filters_url": filtered.then(|| {
+                    let keep: Vec<(String, String)> = params
+                        .iter()
+                        .filter(|(k, _)| k == "q" || k == "o")
+                        .cloned()
+                        .collect();
+                    qs(&keep, &[])
+                }),
                 "search_enabled": !meta.admin.search_fields.is_empty(),
                 "q": params.iter().find(|(k, _)| k == "q").map(|(_, v)| v.clone()).unwrap_or_default(),
                 "keep_params": keep,
@@ -919,6 +1199,75 @@ async fn changelist(
             }),
         )
         .await)
+}
+
+/// The change list as CSV: its columns, filters, search and ordering.
+async fn changelist_export(
+    State(app): State<App>,
+    Path((a, m)): Path<(String, String)>,
+    headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
+) -> AdminResult {
+    let meta = model_or_404(&app, &a, &m)?;
+    let ctx = Ctx::staff(&app, &headers, &list_url(&meta)).await?;
+    if !ctx.can_view(&meta) {
+        return Err(forbidden());
+    }
+    let filter = match changelist_filter(&app, &meta, &params).await {
+        Ok(f) => f,
+        Err(e) => {
+            ctx.message("error", format!("Invalid filter: {e}")).await;
+            return Ok(Redirect::to(&list_url(&meta)).into_response());
+        }
+    };
+    let display: Vec<&str> = if meta.admin.list_display.is_empty() {
+        vec!["id"]
+    } else {
+        meta.admin.list_display.clone()
+    };
+    let objects = Objects::new(app.clone(), meta.clone());
+    let mut sort = params
+        .iter()
+        .find(|(k, _)| k == "o")
+        .map(|(_, o)| query::sort_doc(&meta, &[o.as_str()]))
+        .unwrap_or_else(|| objects.default_sort());
+    sort.insert("_id", 1);
+    let mut body = export::csv_line(display.iter().map(|p| column_label(&app, &meta, p)));
+    const BATCH: u64 = 1000;
+    let mut skip = 0;
+    while skip < export::MAX_ROWS {
+        let docs = objects
+            .find(
+                filter.clone(),
+                FindOptions {
+                    sort: Some(sort.clone()),
+                    skip: Some(skip),
+                    limit: Some(BATCH.min(export::MAX_ROWS - skip) as i64),
+                },
+            )
+            .await
+            .map_err(server_error)?;
+        let cells = resolve_columns(&app, &meta, &docs, &display)
+            .await
+            .map_err(server_error)?;
+        for row in cells {
+            body.push_str(&export::csv_line(row.into_iter().map(|(t, b)| match b {
+                Some(b) => b.to_string(),
+                None if t == "-" => String::new(),
+                None => t,
+            })));
+        }
+        let n = docs.len() as u64;
+        if n < BATCH {
+            break;
+        }
+        skip += n;
+    }
+    Ok(export::attachment(
+        &export::filename(&meta.verbose_name_plural.replace(' ', "-"), "csv"),
+        "text/csv; charset=utf-8",
+        body,
+    ))
 }
 
 fn parse_ids(values: &[&str]) -> Vec<Bson> {
@@ -939,11 +1288,14 @@ async fn changelist_action(
     let ctx = Ctx::staff(&app, &headers, &list_url(&meta)).await?;
     let form = Form::parse(&body);
     ctx.check_csrf(&headers, &form)?;
-    if form.get("action") != Some("delete_selected") {
+    let action = form.get("action").unwrap_or_default();
+    let custom = meta.admin.actions.iter().find(|a| a.name == action);
+    if action != "delete_selected" && custom.is_none() {
         ctx.message("warning", "No action selected.").await;
         return Ok(Redirect::to(&list_url(&meta)).into_response());
     }
-    if !ctx.can(&meta, "delete") {
+    let permission = custom.map_or("delete", |a| a.permission);
+    if !ctx.can(&meta, permission) {
         return Err(forbidden());
     }
     let ids = parse_ids(&form.get_all("_selected_action"));
@@ -955,7 +1307,35 @@ async fn changelist_action(
         .await;
         return Ok(Redirect::to(&list_url(&meta)).into_response());
     }
+    if let Some(a) = custom {
+        let req = ActionRequest {
+            app: app.clone(),
+            ids: ids.iter().filter_map(|b| b.as_object_id()).collect(),
+            username: ctx.user.username.clone(),
+        };
+        match (a.run)(req).await {
+            Ok(msg) => ctx.message("success", msg).await,
+            Err(e) => {
+                tracing::error!(action = a.name, error = %format!("{e:#}"), "admin action failed");
+                ctx.message("error", format!("{} failed: {e}", a.label))
+                    .await;
+            }
+        }
+        return Ok(Redirect::to(&list_url(&meta)).into_response());
+    }
     let objects = Objects::new(app.clone(), meta.clone());
+    if meta.label == auth::USER {
+        for d in objects
+            .all(doc! {"_id": {"$in": ids.clone()}})
+            .await
+            .map_err(server_error)?
+        {
+            if let Err(msg) = user_deletable(&ctx, &d) {
+                ctx.message("error", msg).await;
+                return Ok(Redirect::to(&list_url(&meta)).into_response());
+            }
+        }
+    }
     if form.get("post") == Some("yes") {
         return match objects.delete_where(doc! {"_id": {"$in": ids}}).await {
             Ok(n) => {
@@ -1079,6 +1459,24 @@ async fn change_save(
     forms::save(&ctx, &meta, Some(&d), &form).await
 }
 
+/// Users: nobody deletes themselves, only superusers delete superusers.
+fn user_deletable(ctx: &Ctx, d: &Document) -> Result<(), String> {
+    if d.get_object_id("_id").ok() == Some(ctx.user.id) {
+        return Err("You cannot delete your own account.".into());
+    }
+    if !users::may_manage(&ctx.user, d) {
+        return Err("Only a superuser can delete a superuser.".into());
+    }
+    Ok(())
+}
+
+fn deletable(ctx: &Ctx, meta: &ModelMeta, d: &Document) -> Result<(), Response> {
+    if meta.label == auth::USER && user_deletable(ctx, d).is_err() {
+        return Err(forbidden());
+    }
+    Ok(())
+}
+
 async fn delete_form(
     State(app): State<App>,
     Path((a, m, id)): Path<(String, String, String)>,
@@ -1090,6 +1488,7 @@ async fn delete_form(
         return Err(forbidden());
     }
     let d = load_object(&app, &meta, &id).await?;
+    deletable(&ctx, &meta, &d)?;
     let oid = d.get_object_id("_id").unwrap();
     let related = Objects::new(app.clone(), meta.clone())
         .delete_preview(vec![Bson::ObjectId(oid)])
@@ -1129,6 +1528,7 @@ async fn delete_confirm(
     let form = Form::parse(&body);
     ctx.check_csrf(&headers, &form)?;
     let d = load_object(&app, &meta, &id).await?;
+    deletable(&ctx, &meta, &d)?;
     let name = meta.str_of(&d);
     match Objects::new(app.clone(), meta.clone())
         .delete(d.get_object_id("_id").unwrap())
@@ -1232,6 +1632,9 @@ async fn user_password_form(
         return Err(forbidden());
     }
     let d = load_object(&app, &meta, &id).await?;
+    if !users::may_manage(&ctx.user, &d) {
+        return Err(forbidden());
+    }
     let name = meta.str_of(&d);
     Ok(ctx
         .render(
@@ -1259,6 +1662,9 @@ async fn user_password_change(
     let form = Form::parse(&body);
     ctx.check_csrf(&headers, &form)?;
     let d = load_object(&app, &meta, &id).await?;
+    if !users::may_manage(&ctx.user, &d) {
+        return Err(forbidden());
+    }
     let target: User = mongodb::bson::from_document(d.clone()).map_err(server_error)?;
     let pf = check_new_password(&form, &target);
     let name = meta.str_of(&d);

@@ -26,6 +26,7 @@ pub fn router() -> axum::Router<App> {
         .route(&format!("{p}/tasks/{{id}}/"), get(task_detail))
         .route(&format!("{p}/schema.json"), get(schema))
         .merge(api::model_routes(p))
+        .merge(super::dashboard::routes())
 }
 
 fn require_staff(identity: &Identity) -> ApiResult<()> {

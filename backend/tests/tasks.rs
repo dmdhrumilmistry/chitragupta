@@ -10,6 +10,7 @@ use chitragupta::framework::tasks::{TaskState, worker};
 use common::*;
 use mongodb::bson::{Document, doc, oid::ObjectId};
 use serde_json::{Value, json};
+use wiremock::matchers::header;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -408,5 +409,525 @@ async fn worker_runs_queued_tasks() {
     assert!(done, "the worker did not run the tasks");
     tx.send(()).unwrap();
     w.await.unwrap().unwrap();
+    t.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn github_security_alerts_and_notifications() {
+    let gh = MockServer::start().await;
+    let hooks = MockServer::start().await;
+    let secret = sample_github_token();
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/api/code-scanning/alerts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"number": 1, "state": "open", "html_url": "https://github.com/acme/api/security/code-scanning/1",
+             "rule": {"id": "py/sql-injection", "severity": "error", "security_severity_level": "critical",
+                      "description": "SQL query built from user-controlled sources", "tags": ["external/cwe/cwe-089"]},
+             "tool": {"name": "CodeQL"},
+             "most_recent_instance": {"location": {"path": "app/db.py", "start_line": 40}, "message": {"text": "m"}}},
+            {"number": 2, "state": "open", "rule": {"severity": "note", "description": "Unused import"},
+             "tool": {"name": "CodeQL"}, "most_recent_instance": {"location": {"path": "a.py", "start_line": 1}}}
+        ])))
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/api/secret-scanning/alerts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"number": 5, "state": "open", "secret_type": "github_personal_access_token",
+             "secret_type_display_name": "GitHub Personal Access Token", "secret": &secret, "validity": "active",
+             "html_url": "https://github.com/acme/api/security/secret-scanning/5"}
+        ])))
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/api/secret-scanning/alerts/5/locations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"type": "commit", "details": {"path": "config/.env", "start_line": 3, "commit_sha": "abc123"}}
+        ])))
+        .expect(1)
+        .mount(&gh)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/slack"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&hooks)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&hooks)
+        .await;
+
+    let (gh_uri, hooks_uri) = (gh.uri(), hooks.uri());
+    let t = TestApp::with(
+        "ghas",
+        |s| {
+            s.github.api_url = gh_uri;
+            s.github.token = Some("test-token".into());
+            s.alerts.slack_webhook_url = Some(format!("{hooks_uri}/slack"));
+            s.alerts.webhook_url = Some(format!("{hooks_uri}/hook"));
+            s.alerts.webhook_secret = Some("shh".into());
+        },
+        |_| {},
+    )
+    .await;
+    let owner = t
+        .app
+        .objects(REPO_OWNER)
+        .unwrap()
+        .collection()
+        .insert_one(doc! {"name": "acme", "platform": "github", "is_organization": true})
+        .await
+        .unwrap()
+        .inserted_id;
+    let repo = t
+        .app
+        .objects(REPO)
+        .unwrap()
+        .create(doc! {"https_url": "https://github.com/acme/api.git", "ssh_url": "git@github.com:acme/api.git",
+                      "owner_id": owner, "name": "api"})
+        .await
+        .unwrap();
+    let repo_id = repo.get_object_id("_id").unwrap();
+    let asset = t
+        .app
+        .objects(ASSET)
+        .unwrap()
+        .find_one(doc! {"repo_id": repo_id})
+        .await
+        .unwrap()
+        .unwrap();
+    let asset_pk = asset.get_object_id("_id").unwrap().to_hex();
+
+    let out = run(
+        &t,
+        "fetch_code_scanning_alerts",
+        json!({"asset_pk": &asset_pk}),
+    )
+    .await;
+    assert_eq!(out["created_vulns_count"], 2, "{out}");
+    assert_eq!(
+        out["alerts_sent"], 1,
+        "only the critical alert is announced: {out}"
+    );
+    let v = t
+        .app
+        .objects(VULNERABILITY)
+        .unwrap()
+        .find_one(doc! {"source": "codeql", "external_id": "github:acme/api#code-scanning/1"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(v.get_str("severity").unwrap(), "critical");
+    assert_eq!(v.get_i64("line_number").unwrap(), 40);
+    // Imported again: nothing new, nothing announced.
+    let out = run(
+        &t,
+        "fetch_code_scanning_alerts",
+        json!({"asset_pk": &asset_pk}),
+    )
+    .await;
+    assert_eq!(out["existing_vulns_count"], 2);
+    assert_eq!(out["alerts_sent"], 0);
+
+    let pk = repo_id.to_hex();
+    let out = run(&t, "fetch_secret_scanning_alerts", json!({"repo_pk": &pk})).await;
+    assert_eq!(out["created"], 1, "{out}");
+    assert_eq!(out["alerts_sent"], 1);
+    let out = run(&t, "fetch_secret_scanning_alerts", json!({"repo_pk": &pk})).await;
+    assert_eq!(out["existing"], 1, "the location is asked once: {out}");
+    let r = t
+        .app
+        .objects(SECRET_SCAN_RESULT)
+        .unwrap()
+        .find_one(doc! {"source": "github"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.get_str("file_path").unwrap(), "config/.env");
+    assert_eq!(r.get_str("secret_value").unwrap(), secret);
+    assert!(r.get_bool("is_verified").unwrap());
+
+    // What reached Slack and the webhook: no raw secret, a valid signature.
+    let received = hooks.received_requests().await.unwrap();
+    assert_eq!(received.len(), 4, "two batches, two channels each");
+    for req in &received {
+        let body = String::from_utf8_lossy(&req.body);
+        assert!(
+            !body.contains(&secret),
+            "a secret leaked into a notification: {body}"
+        );
+        if req.url.path() == "/hook" {
+            let sig = req
+                .headers
+                .get("x-chitragupta-signature")
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert_eq!(sig, chitragupta::core::alerts::signature("shh", &req.body));
+            let v: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(v["event"], "chitragupta.findings");
+        }
+    }
+    let slack: Vec<Value> = received
+        .iter()
+        .filter(|r| r.url.path() == "/slack")
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(slack[0]["text"], "Chitragupta: 1 new vulnerability");
+    assert_eq!(slack[1]["text"], "Chitragupta: 1 new secret");
+
+    // Without Advanced Security: reported, not an error.
+    let out = run(&t, "sync_code_scanning_alerts", json!({})).await;
+    assert_eq!(out["total_repos_triggered"], 1);
+    t.finish().await;
+}
+
+/// A detector whose verifier is `server`: `Bearer <key>` answered 200 is
+/// live, 401 is rejected.
+fn test_scanner(server: &str, dir: &std::path::Path) -> chitragupta::core::scanner::Scanner {
+    std::fs::write(
+        dir.join("cg-test-token.yaml"),
+        format!(
+            r#"id: cg-test-token
+name: Chitragupta Test Token
+platform: Test
+description: A token only the tests use.
+severity: high
+detect:
+  keywords: [cgtest_]
+  patterns:
+    - name: key
+      regex: '\b(cgtest_[a-z0-9]{{20}})\b'
+verify:
+  request:
+    url: {server}/whoami
+    auth: {{ type: bearer, token: "{{{{ key }}}}" }}
+  valid: {{ status: [200] }}
+  invalid: {{ status: [401] }}
+"#
+        ),
+    )
+    .unwrap();
+    let mut s = chitragupta::Settings::for_tests("unused").scan;
+    s.templates = vec![dir.to_path_buf()];
+    s.detectors = vec!["cg-test-token".into()];
+    chitragupta::core::scanner::Scanner::with_http(
+        &s,
+        kubera::http::HttpOptions {
+            allow_http: true,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reverify_closes_rotated_secrets_and_announces_live_ones() {
+    let vendor = MockServer::start().await;
+    let (rotated, leaked) = ("cgtest_aaaaaaaaaaaaaaaaaaaa", "cgtest_bbbbbbbbbbbbbbbbbbbb");
+    Mock::given(method("GET"))
+        .and(path("/whoami"))
+        .and(header(
+            "authorization",
+            format!("Bearer {rotated}").as_str(),
+        ))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&vendor)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/whoami"))
+        .and(header("authorization", format!("Bearer {leaked}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 1})))
+        .mount(&vendor)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/slack"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&vendor)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let scanner = test_scanner(&vendor.uri(), dir.path());
+    let slack = format!("{}/slack", vendor.uri());
+    let t = TestApp::with(
+        "reverify",
+        |s| s.alerts.slack_webhook_url = Some(slack),
+        |b| {
+            b.extension(chitragupta::core::Services::preset(None, Some(scanner)));
+        },
+    )
+    .await;
+    let results = t.app.objects(SECRET_SCAN_RESULT).unwrap();
+    let make = async |value: &str, extra: Document| {
+        let mut d = doc! {
+            "file_path": ".env", "file_line": 3, "secret_type": "cg-test-token",
+            "secret_value": value, "secret_parts": {"key": value}, "source": "kubera",
+        };
+        d.extend(extra);
+        results
+            .create(d)
+            .await
+            .unwrap()
+            .get_object_id("_id")
+            .unwrap()
+    };
+    let was_live = make(
+        rotated,
+        doc! {"is_verified": true, "verification_status": "verified"},
+    )
+    .await;
+    let now_live = make(
+        leaked,
+        doc! {"is_verified": false, "verification_status": "unknown"},
+    )
+    .await;
+    let dismissed = make(leaked, doc! {"is_false_positive": true}).await;
+    let legacy = results
+        .create(doc! {"file_path": "a", "secret_type": "github", "secret_value": "x"})
+        .await
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+
+    let out = run(&t, "reverify_open_secrets", json!({})).await;
+    assert_eq!(out["rotated"], 1, "{out}");
+    assert_eq!(out["live"], 1);
+    assert_eq!(out["newly_live"], 1);
+    assert_eq!(out["alerts_sent"], 1);
+    let get = async |id| results.get(id).await.unwrap().unwrap();
+    let d = get(was_live).await;
+    assert!(d.get_bool("is_rotated").unwrap());
+    assert_eq!(d.get_str("verification_status").unwrap(), "invalid");
+    assert!(d.get_datetime("rotated_at").is_ok());
+    let d = get(now_live).await;
+    assert!(d.get_bool("is_verified").unwrap());
+    assert!(!d.get_bool("is_rotated").unwrap_or(false));
+    assert!(
+        get(dismissed)
+            .await
+            .get_datetime("last_verified_at")
+            .is_err(),
+        "false positives are left alone"
+    );
+
+    // Asked for by id: results without parts cannot be verified.
+    let out = run(
+        &t,
+        "verify_secrets",
+        json!({"ids": [legacy.to_hex(), now_live.to_hex()]}),
+    )
+    .await;
+    assert_eq!(out["skipped"], 1, "{out}");
+    assert_eq!(out["live"], 1);
+    assert_eq!(out["newly_live"], 0, "already known to be live: {out}");
+
+    let slack: Vec<Value> = vendor
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/slack")
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(slack.len(), 1);
+    assert!(!slack[0].to_string().contains(leaked));
+
+    // An inconclusive answer (the vendor is down) keeps what is known.
+    vendor.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/whoami"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&vendor)
+        .await;
+    let out = run(&t, "verify_secrets", json!({"ids": [now_live.to_hex()]})).await;
+    assert_eq!(out["live"], 0, "{out}");
+    let d = get(now_live).await;
+    assert!(d.get_bool("is_verified").unwrap(), "{d}");
+    assert!(!d.get_bool("is_rotated").unwrap_or(false));
+    t.finish().await;
+}
+
+#[tokio::test]
+async fn default_schedule_names_registered_tasks() {
+    let t = TestApp::with(
+        "schedule",
+        |s| {
+            s.schedule = chitragupta::settings::DEFAULT_SCHEDULE
+                .iter()
+                .map(|(n, task, c)| (n.to_string(), (task.to_string(), c.to_string())))
+                .collect();
+        },
+        |_| {},
+    )
+    .await;
+    let entries = chitragupta::framework::tasks::beat::entries(&t.app).unwrap();
+    assert_eq!(entries.len(), chitragupta::settings::DEFAULT_SCHEDULE.len());
+    t.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failing_and_panicking_tasks_release_their_locks() {
+    use chitragupta::framework::tasks::TaskQueue;
+    let t = TestApp::with(
+        "locks",
+        |_| {},
+        |b| {
+            b.tasks.register(
+                "test_fail",
+                "Takes a lock, then fails.",
+                vec![],
+                |app, _| async move {
+                    let _g = TaskQueue::lock(&app, "lock:test_fail", Duration::from_secs(600))
+                        .await?
+                        .expect("free");
+                    anyhow::bail!("on purpose")
+                },
+            );
+            b.tasks.register(
+                "test_panic",
+                "Takes a lock, then panics.",
+                vec![],
+                |app, _| async move {
+                    let _g = TaskQueue::lock(&app, "lock:test_panic", Duration::from_secs(600))
+                        .await?
+                        .expect("free");
+                    if std::hint::black_box(true) {
+                        panic!("kaboom");
+                    }
+                    Ok(json!({}))
+                },
+            );
+        },
+    )
+    .await;
+    let failed = t.app.delay("test_fail", json!({})).await.unwrap();
+    let panicked = t.app.delay("test_panic", json!({})).await.unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let app = t.app.clone();
+    let w = tokio::spawn(async move {
+        worker::run(app, "test".into(), async {
+            let _ = rx.await;
+        })
+        .await
+    });
+    let mut done = false;
+    for _ in 0..100 {
+        let a = t.app.queue.record(&failed).await.unwrap().unwrap();
+        let b = t.app.queue.record(&panicked).await.unwrap().unwrap();
+        if a.state == TaskState::Failure && b.state == TaskState::Failure {
+            assert!(a.error.unwrap().contains("on purpose"));
+            assert!(b.error.unwrap().contains("task panicked: kaboom"));
+            done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(done, "both tasks end as failures");
+    tx.send(()).unwrap();
+    w.await.unwrap().unwrap();
+    for key in ["lock:test_fail", "lock:test_panic"] {
+        let mut free = false;
+        for _ in 0..50 {
+            if t.app
+                .queue
+                .try_lock(key, Duration::from_secs(5))
+                .await
+                .unwrap()
+            {
+                free = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(free, "{key} was released");
+    }
+    t.finish().await;
+}
+
+#[tokio::test]
+async fn repo_stats_count_open_findings() {
+    let t = TestApp::new("repostats").await;
+    let owner = t
+        .app
+        .objects(REPO_OWNER)
+        .unwrap()
+        .create(doc! {"name": "acme", "platform": "github"})
+        .await
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+    let mut repos = vec![];
+    for name in ["api", "web"] {
+        repos.push(
+            t.app
+                .objects(REPO)
+                .unwrap()
+                .create(doc! {"name": name, "owner_id": owner,
+                "https_url": format!("https://github.com/acme/{name}.git"),
+                "ssh_url": format!("git@github.com:acme/{name}.git")})
+                .await
+                .unwrap()
+                .get_object_id("_id")
+                .unwrap(),
+        );
+    }
+    let secrets = t.app.objects(SECRET_SCAN_RESULT).unwrap();
+    for (live, rotated, fp) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
+        secrets
+            .create(doc! {"repo_id": repos[0], "file_path": "a", "secret_type": "x", "secret_value": "y",
+                "is_verified": live, "is_rotated": rotated, "is_false_positive": fp})
+            .await
+            .unwrap();
+    }
+    let asset = t
+        .app
+        .objects(ASSET)
+        .unwrap()
+        .find_one(doc! {"repo_id": repos[0]})
+        .await
+        .unwrap()
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+    for (id, severity, state) in [
+        ("a", "critical", "open"),
+        ("b", "high", "fixed"),
+        ("c", "low", "open"),
+    ] {
+        t.app
+            .objects(VULNERABILITY)
+            .unwrap()
+            .create(
+                doc! {"asset_id": asset, "source": "dependabot", "external_id": id,
+                "title": id, "severity": severity, "state": state},
+            )
+            .await
+            .unwrap();
+    }
+    // Stale counts on the other repository are reset.
+    t.app
+        .objects(REPO)
+        .unwrap()
+        .collection()
+        .update_one(doc! {"_id": repos[1]}, doc! {"$set": {"open_secrets": 9}})
+        .await
+        .unwrap();
+
+    let out = run(&t, "refresh_repo_stats", json!({})).await;
+    assert_eq!(out["repos"], 2, "{out}");
+    let get = async |id| t.app.objects(REPO).unwrap().get(id).await.unwrap().unwrap();
+    let r = get(repos[0]).await;
+    assert_eq!(r.get_i64("open_secrets").unwrap(), 2, "{r}");
+    assert_eq!(r.get_i64("live_secrets").unwrap(), 1);
+    assert_eq!(r.get_i64("open_vulnerabilities").unwrap(), 2);
+    assert_eq!(r.get_i64("severe_vulnerabilities").unwrap(), 1);
+    let r = get(repos[1]).await;
+    assert_eq!(r.get_i64("open_secrets").unwrap(), 0, "{r}");
+    assert_eq!(r.get_i64("live_secrets").unwrap(), 0);
     t.finish().await;
 }

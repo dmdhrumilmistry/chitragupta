@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::app::{App, AppBuilder};
-use super::orm::meta::{AdminOptions, Field, ModelMeta, OnDelete};
+use super::orm::meta::{ActionRequest, AdminAction, AdminOptions, Field, ModelMeta, OnDelete};
 use super::orm::{Model, OrmError};
 
 pub const USER: &str = "auth.user";
@@ -64,10 +64,28 @@ pub fn install(b: &mut AppBuilder) {
             .ordering(&["username"])
             .display(|d| d.get_str("username").unwrap_or("").to_string())
             .admin(AdminOptions {
-                list_display: vec!["username", "email", "first_name", "last_name", "is_staff", "is_superuser", "is_active"],
+                list_display: vec![
+                    "username",
+                    "email",
+                    "first_name",
+                    "last_name",
+                    "is_active",
+                    "is_staff",
+                    "is_superuser",
+                    "last_login",
+                    "date_joined",
+                ],
                 search_fields: vec!["username", "first_name", "last_name", "email"],
-                list_filter: vec!["is_staff", "is_superuser", "is_active"],
+                list_filter: vec!["is_active", "is_staff", "is_superuser", "last_login", "date_joined"],
                 list_per_page: 100,
+                actions: vec![
+                    AdminAction::new("activate", "Activate selected users", |r| async move {
+                        set_active(r, true).await
+                    }),
+                    AdminAction::new("deactivate", "Deactivate selected users", |r| async move {
+                        set_active(r, false).await
+                    }),
+                ],
                 ..Default::default()
             }),
     );
@@ -90,11 +108,42 @@ pub fn install(b: &mut AppBuilder) {
             .admin(AdminOptions {
                 list_display: vec!["name", "user", "prefix", "created_at", "last_used_at"],
                 search_fields: vec!["name", "prefix", "user__username"],
-                list_filter: vec!["created_at"],
+                list_filter: vec!["user", "created_at", "last_used_at"],
                 list_per_page: 100,
                 ..Default::default()
             }),
     );
+}
+
+/// Bulk (de)activation, never of oneself, and of superusers only by a
+/// superuser.
+async fn set_active(r: ActionRequest, active: bool) -> anyhow::Result<String> {
+    let users = r.app.objects(USER)?;
+    let actor = users
+        .find_one(doc! {"username": &r.username})
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("unknown user"))?;
+    let mut filter = doc! {
+        "_id": {"$in": r.ids.iter().filter(|i| Some(**i) != actor.get_object_id("_id").ok()).collect::<Vec<_>>()},
+    };
+    if !actor.get_bool("is_superuser").unwrap_or(false) {
+        filter.insert("is_superuser", doc! {"$ne": true});
+    }
+    let n = users
+        .update_where(filter, doc! {"is_active": active})
+        .await?;
+    let skipped = r.ids.len() as u64 - n.min(r.ids.len() as u64);
+    let mut msg = format!(
+        "{n} user{} {}.",
+        if n == 1 { " was" } else { "s were" },
+        if active { "activated" } else { "deactivated" }
+    );
+    if skipped > 0 {
+        msg.push_str(&format!(
+            " {skipped} left as they were (already so, yourself, or a superuser)."
+        ));
+    }
+    Ok(msg)
 }
 
 fn default_true() -> bool {

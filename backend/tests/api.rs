@@ -4,7 +4,7 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use chitragupta::core::models::{REPO, REPO_OWNER, SECRET_SCAN_RESULT};
+use chitragupta::core::models::{ASSET, REPO, REPO_OWNER, SECRET_SCAN_RESULT, VULNERABILITY};
 use common::*;
 use mongodb::bson::doc;
 use serde_json::json;
@@ -12,10 +12,10 @@ use serde_json::json;
 #[tokio::test]
 async fn trigger_task_permissions_and_validation() {
     let t = TestApp::new("trigger").await;
-    t.user("admin", "correct horse battery", true).await;
-    t.user("bob", "correct horse battery", false).await;
-    let admin = basic("admin", "correct horse battery");
-    let bob = basic("bob", "correct horse battery");
+    t.user("admin", password(), true).await;
+    t.user("bob", password(), false).await;
+    let admin = basic("admin", password());
+    let bob = basic("bob", password());
     let body = json!({"task_name": "sync_user_repos"});
 
     let (s, v) = t
@@ -38,7 +38,7 @@ async fn trigger_task_permissions_and_validation() {
         .json(send_json(
             "POST",
             "/api/core/trigger-task/",
-            Some(&basic("admin", "wrong")),
+            Some(&basic("admin", &password()[1..])),
             &body,
         ))
         .await;
@@ -123,8 +123,8 @@ async fn trigger_task_permissions_and_validation() {
 #[tokio::test]
 async fn crud_filters_and_signals() {
     let t = TestApp::new("crud").await;
-    t.user("admin", "correct horse battery", true).await;
-    let admin = basic("admin", "correct horse battery");
+    t.user("admin", password(), true).await;
+    let admin = basic("admin", password());
 
     let (s, v) = t
         .json(send_json(
@@ -247,8 +247,8 @@ async fn crud_filters_and_signals() {
 #[tokio::test]
 async fn secrets_are_redacted_for_non_superusers() {
     let t = TestApp::new("redact").await;
-    t.user("admin", "correct horse battery", true).await;
-    t.user("viewer", "correct horse battery", false).await;
+    t.user("admin", password(), true).await;
+    t.user("viewer", password(), false).await;
     let secret = sample_github_token();
     t.app
         .objects(SECRET_SCAN_RESULT)
@@ -267,7 +267,7 @@ async fn secrets_are_redacted_for_non_superusers() {
     let (s, v) = t
         .json(get(
             "/api/core/secret-scan-results/",
-            Some(&basic("viewer", "correct horse battery")),
+            Some(&basic("viewer", password())),
         ))
         .await;
     assert_eq!(s, StatusCode::OK);
@@ -278,7 +278,7 @@ async fn secrets_are_redacted_for_non_superusers() {
     let (_, v) = t
         .json(get(
             "/api/core/secret-scan-results/",
-            Some(&basic("admin", "correct horse battery")),
+            Some(&basic("admin", password())),
         ))
         .await;
     assert_eq!(v["results"][0]["secret_value"], secret.as_str());
@@ -288,7 +288,7 @@ async fn secrets_are_redacted_for_non_superusers() {
         .json(send_json(
             "POST",
             "/api/core/repo-owners/",
-            Some(&basic("viewer", "correct horse battery")),
+            Some(&basic("viewer", password())),
             &json!({"name": "x"}),
         ))
         .await;
@@ -299,7 +299,7 @@ async fn secrets_are_redacted_for_non_superusers() {
 #[tokio::test]
 async fn api_tokens_and_schema() {
     let t = TestApp::new("tokens").await;
-    let u = t.user("admin", "correct horse battery", true).await;
+    let u = t.user("admin", password(), true).await;
     let key = chitragupta::framework::auth::create_token(&t.app, u.id, "ci")
         .await
         .unwrap();
@@ -335,7 +335,7 @@ fn cookies(headers: &axum::http::HeaderMap) -> Vec<(String, String)> {
 #[tokio::test]
 async fn admin_login_and_changelist() {
     let t = TestApp::new("admin").await;
-    t.user("admin", "correct horse battery", true).await;
+    t.user("admin", password(), true).await;
 
     let (s, h, _) = t.request(get("/admin/", None)).await;
     assert_eq!(s, StatusCode::SEE_OTHER);
@@ -366,13 +366,25 @@ async fn admin_login_and_changelist() {
             )))
             .unwrap()
     };
-    let (s, _, _) = t.request(login("correct+horse+battery", "x")).await;
+    let (s, _, _) = t.request(login(password(), "x")).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "a wrong CSRF token is refused");
-    let (s, _, body) = t.request(login("nope", &csrf)).await;
+    let empty = Request::post("/admin/login/")
+        .header(header::HOST, "localhost")
+        .header(header::ORIGIN, "http://localhost")
+        .header(header::COOKIE, "csrftoken=")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(format!(
+            "csrfmiddlewaretoken=&username=admin&password={}",
+            password()
+        )))
+        .unwrap();
+    let (s, _, _) = t.request(empty).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "an empty CSRF pair is refused");
+    let (s, _, body) = t.request(login(&password()[1..], &csrf)).await;
     assert_eq!(s, StatusCode::OK);
     assert!(String::from_utf8_lossy(&body).contains("correct username and password"));
 
-    let (s, h, _) = t.request(login("correct+horse+battery", &csrf)).await;
+    let (s, h, _) = t.request(login(password(), &csrf)).await;
     assert_eq!(s, StatusCode::SEE_OTHER);
     assert_eq!(h[header::LOCATION], "/admin/core/repo/");
     let session = cookies(&h)
@@ -444,7 +456,7 @@ async fn admin_login_and_changelist() {
 #[tokio::test]
 async fn admin_masks_secrets_for_non_superusers() {
     let t = TestApp::new("admin_secrets").await;
-    let staff = t.user("triager", "correct horse battery", false).await;
+    let staff = t.user("triager", password(), false).await;
     t.app
         .db
         .collection::<mongodb::bson::Document>("auth_user")
@@ -513,5 +525,769 @@ async fn admin_masks_secrets_for_non_superusers() {
         .unwrap();
     assert_eq!(saved.get_str("secret_value").unwrap(), secret);
     assert!(saved.get_bool("is_false_positive").unwrap());
+    t.finish().await;
+}
+
+/// A staff member with these permissions, and their session cookie.
+async fn staff_cookie(t: &TestApp, name: &str, perms: &[&str]) -> (String, String) {
+    let staff = t.user(name, password(), false).await;
+    t.app
+        .db
+        .collection::<mongodb::bson::Document>("auth_user")
+        .update_one(
+            doc! {"_id": staff.id},
+            doc! {"$set": {"is_staff": true, "permissions": perms}},
+        )
+        .await
+        .unwrap();
+    let session = chitragupta::framework::auth::session::create(&t.app, staff.id)
+        .await
+        .unwrap();
+    let csrf = "b".repeat(32);
+    (format!("sessionid={}; csrftoken={csrf}", session.key), csrf)
+}
+
+fn admin_post(url: &str, cookie: &str, body: String) -> Request<Body> {
+    Request::post(url)
+        .header(header::HOST, "localhost")
+        .header(header::ORIGIN, "http://localhost")
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn admin_triage_actions() {
+    let t = TestApp::new("admin_triage").await;
+    let results = t.app.objects(SECRET_SCAN_RESULT).unwrap();
+    let mut ids = vec![];
+    for path in [".env", "config.yml", "keep.txt"] {
+        let d = results
+            .create(doc! {"file_path": path, "secret_type": "github-token", "secret_value": "x"})
+            .await
+            .unwrap();
+        ids.push(d.get_object_id("_id").unwrap());
+    }
+    let url = "/admin/core/secretscanresult/";
+
+    // Viewing only: no actions offered, none accepted.
+    let (viewer, csrf) = staff_cookie(&t, "viewer", &["core.view_secretscanresult"]).await;
+    let page = |cookie: &str| {
+        Request::get(url)
+            .header(header::HOST, "localhost")
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (_, _, body) = t.request(page(&viewer)).await;
+    assert!(!String::from_utf8_lossy(&body).contains("mark_false_positive"));
+    let form = format!(
+        "csrfmiddlewaretoken={csrf}&action=mark_false_positive&_selected_action={}",
+        ids[0].to_hex()
+    );
+    let (s, _, _) = t.request(admin_post(url, &viewer, form)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    let (triager, csrf) = staff_cookie(
+        &t,
+        "triager",
+        &[
+            "core.view_secretscanresult",
+            "core.change_secretscanresult",
+            "core.change_vulnerability",
+        ],
+    )
+    .await;
+    let (_, _, body) = t.request(page(&triager)).await;
+    let html = String::from_utf8_lossy(&body);
+    assert!(html.contains("Mark selected as false positives"), "{html}");
+    assert!(
+        !html.contains("delete_selected"),
+        "deleting needs the delete permission"
+    );
+
+    let form = format!(
+        "csrfmiddlewaretoken={csrf}&action=mark_false_positive&_selected_action={}&_selected_action={}",
+        ids[0].to_hex(),
+        ids[1].to_hex()
+    );
+    let (s, _, _) = t.request(admin_post(url, &triager, form)).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let (_, _, body) = t.request(page(&triager)).await;
+    assert!(String::from_utf8_lossy(&body).contains("2 secrets were marked as false positives."));
+    for (i, id) in ids.iter().enumerate() {
+        let d = results.get(*id).await.unwrap().unwrap();
+        assert_eq!(d.get_bool("is_false_positive").unwrap_or(false), i < 2);
+        assert_eq!(d.get_str("triaged_by").ok(), (i < 2).then_some("triager"));
+    }
+
+    let form = format!(
+        "csrfmiddlewaretoken={csrf}&action=mark_rotated&_selected_action={}",
+        ids[2].to_hex()
+    );
+    t.request(admin_post(url, &triager, form)).await;
+    let d = results.get(ids[2]).await.unwrap().unwrap();
+    assert!(d.get_bool("is_rotated").unwrap());
+    assert!(d.get_datetime("rotated_at").is_ok());
+
+    // Re-verification is queued as a task.
+    let form = format!(
+        "csrfmiddlewaretoken={csrf}&action=reverify&_selected_action={}",
+        ids[2].to_hex()
+    );
+    t.request(admin_post(url, &triager, form)).await;
+    assert_eq!(t.app.queue.pending().await.unwrap(), 1);
+
+    // Vulnerabilities: states.
+    let owner = t
+        .app
+        .objects(REPO_OWNER)
+        .unwrap()
+        .create(doc! {"name": "acme", "platform": "github", "is_organization": true})
+        .await
+        .unwrap();
+    let repo = t
+        .app
+        .objects(REPO)
+        .unwrap()
+        .create(doc! {"https_url": "https://github.com/acme/api.git", "ssh_url": "git@github.com:acme/api.git",
+                      "owner_id": owner.get_object_id("_id").unwrap(), "name": "api"})
+        .await
+        .unwrap();
+    let asset = t
+        .app
+        .objects(ASSET)
+        .unwrap()
+        .find_one(doc! {"repo_id": repo.get_object_id("_id").unwrap()})
+        .await
+        .unwrap()
+        .unwrap();
+    let vulns = t.app.objects(VULNERABILITY).unwrap();
+    let v = vulns
+        .create(
+            doc! {"asset_id": asset.get_object_id("_id").unwrap(), "source": "dependabot",
+            "external_id": "x", "title": "t"},
+        )
+        .await
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+    let form = format!(
+        "csrfmiddlewaretoken={csrf}&action=mark_accepted_risk&_selected_action={}",
+        v.to_hex()
+    );
+    let (s, _, _) = t
+        .request(admin_post("/admin/core/vulnerability/", &triager, form))
+        .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let d = vulns.get(v).await.unwrap().unwrap();
+    assert_eq!(d.get_str("state").unwrap(), "accepted_risk");
+    t.finish().await;
+}
+
+#[tokio::test]
+async fn dashboard_stats_and_exports() {
+    let t = TestApp::new("dashboard").await;
+    t.user("admin", password(), true).await;
+    t.user("bob", password(), false).await;
+    let admin = basic("admin", password());
+    let bob = basic("bob", password());
+    let owner = t
+        .app
+        .objects(REPO_OWNER)
+        .unwrap()
+        .create(doc! {"name": "acme", "platform": "github", "is_organization": true})
+        .await
+        .unwrap();
+    let repo = t
+        .app
+        .objects(REPO)
+        .unwrap()
+        .create(doc! {"https_url": "https://github.com/acme/api.git", "ssh_url": "git@github.com:acme/api.git",
+                      "owner_id": owner.get_object_id("_id").unwrap(), "name": "api"})
+        .await
+        .unwrap();
+    let repo_id = repo.get_object_id("_id").unwrap();
+    let secret = sample_github_token();
+    let results = t.app.objects(SECRET_SCAN_RESULT).unwrap();
+    for (path, live, fp) in [
+        ("=cmd|' /C calc'!A0", true, false),
+        ("b.env", false, false),
+        ("c.env", false, true),
+    ] {
+        results
+            .create(doc! {"file_path": path, "secret_type": "github-pat", "secret_value": &secret,
+                          "repo_id": repo_id, "is_verified": live, "is_false_positive": fp, "source": "kubera"})
+            .await
+            .unwrap();
+    }
+    let asset = t
+        .app
+        .objects(ASSET)
+        .unwrap()
+        .find_one(doc! {"repo_id": repo_id})
+        .await
+        .unwrap()
+        .unwrap();
+    for (id, severity) in [("a", "critical"), ("b", "low"), ("c", "low")] {
+        t.app
+            .objects(VULNERABILITY)
+            .unwrap()
+            .create(
+                doc! {"asset_id": asset.get_object_id("_id").unwrap(), "source": "dependabot",
+                "external_id": id, "title": id, "severity": severity},
+            )
+            .await
+            .unwrap();
+    }
+
+    let (s, _) = t.json(get("/api/core/stats/", None)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = t.json(get("/api/core/stats/", Some(&bob))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "stats need view permissions");
+    let (s, v) = t.json(get("/api/core/stats/", Some(&admin))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["repositories"]["total"], 1);
+    assert_eq!(v["repositories"]["never_scanned"], 1);
+    assert_eq!(v["secrets"]["open"], 2);
+    assert_eq!(v["secrets"]["live"], 1);
+    assert_eq!(v["secrets"]["false_positives"], 1);
+    assert_eq!(v["secrets"]["top_repositories"][0]["name"], "acme/api");
+    assert_eq!(v["secrets"]["top_repositories"][0]["live"], 1);
+    assert_eq!(v["vulnerabilities"]["open"], 3);
+    assert_eq!(
+        v["vulnerabilities"]["open_by_severity"],
+        json!([
+            {"name": "critical", "count": 1}, {"name": "low", "count": 2}
+        ])
+    );
+    assert_eq!(
+        v["vulnerabilities"]["top_repositories"][0]["name"],
+        "acme/api"
+    );
+    let trend = v["trend"]["secrets"].as_array().unwrap();
+    assert_eq!(trend.len(), 30);
+    assert_eq!(trend[29]["count"], 3, "today's findings are counted");
+
+    // The page.
+    let staff = t.user("viewer", password(), false).await;
+    t.app
+        .db
+        .collection::<mongodb::bson::Document>("auth_user")
+        .update_one(
+            doc! {"_id": staff.id},
+            doc! {"$set": {"is_staff": true, "permissions": ["core.view_secretscanresult", "core.view_vulnerability"]}},
+        )
+        .await
+        .unwrap();
+    let session = chitragupta::framework::auth::session::create(&t.app, staff.id)
+        .await
+        .unwrap();
+    let cookie = format!("sessionid={}", session.key);
+    let page = |url: &str| {
+        Request::get(url)
+            .header(header::HOST, "localhost")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (s, _, body) = t.request(page("/admin/dashboard/")).await;
+    let html = String::from_utf8_lossy(&body);
+    assert_eq!(s, StatusCode::OK, "{html}");
+    assert!(html.contains("Security overview"));
+    assert!(
+        html.contains("acme/api") || html.contains("acme&#x2f;api"),
+        "{html}"
+    );
+    assert!(html.contains("Needs rotation"));
+    assert!(!html.contains(&secret[4..]), "no secret on the dashboard");
+    let (_, _, body) = t.request(page("/admin/")).await;
+    assert!(unescape(&body).contains("/admin/dashboard/"));
+
+    // API export: the list's filters and redaction; spreadsheet formulas defused.
+    let (s, h, body) = t
+        .request(get(
+            "/api/core/secret-scan-results/export/?format=csv&is_false_positive=false",
+            Some(&bob),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        h[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/csv")
+    );
+    assert!(
+        h[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .contains("secret-scan-results-")
+    );
+    let csv = String::from_utf8_lossy(&body);
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), 3, "{csv}");
+    assert!(lines[0].starts_with("id,file_path,"), "{}", lines[0]);
+    assert!(!csv.contains(&secret), "redacted for non-superusers");
+    assert!(csv.contains("'=cmd"), "{csv}");
+    let (s, h, body) = t
+        .request(get(
+            "/api/core/vulnerabilities/export/?format=json&severity=low",
+            Some(&bob),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h[header::CONTENT_TYPE], "application/json");
+    let rows: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    let (s, _) = t
+        .json(get(
+            "/api/core/vulnerabilities/export/?format=xlsx",
+            Some(&bob),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = t.json(get("/api/core/vulnerabilities/export/", None)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Admin export: the change list's columns and filters.
+    let (s, _, body) = t
+        .request(page("/admin/core/vulnerability/export/?severity=critical"))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let csv = String::from_utf8_lossy(&body);
+    assert_eq!(csv.lines().count(), 2, "{csv}");
+    assert!(csv.lines().next().unwrap().contains("Severity"), "{csv}");
+    let (_, _, body) = t
+        .request(page("/admin/core/vulnerability/?severity=low"))
+        .await;
+    assert!(unescape(&body).contains("/admin/core/vulnerability/export/?severity=low"));
+    t.finish().await;
+}
+
+/// Page text with the escapes the templates use undone.
+fn unescape(body: &[u8]) -> String {
+    String::from_utf8_lossy(body)
+        .replace("&#x2f;", "/")
+        .replace("&amp;", "&")
+}
+
+async fn set_user(t: &TestApp, id: mongodb::bson::oid::ObjectId, set: mongodb::bson::Document) {
+    t.app
+        .db
+        .collection::<mongodb::bson::Document>("auth_user")
+        .update_one(doc! {"_id": id}, doc! {"$set": set})
+        .await
+        .unwrap();
+}
+
+async fn user_doc(t: &TestApp, id: mongodb::bson::oid::ObjectId) -> mongodb::bson::Document {
+    t.app
+        .db
+        .collection::<mongodb::bson::Document>("auth_user")
+        .find_one(doc! {"_id": id})
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn perms(d: &mongodb::bson::Document) -> Vec<String> {
+    let mut v: Vec<String> = d
+        .get_array("permissions")
+        .map(|a| {
+            a.iter()
+                .filter_map(|b| b.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+#[tokio::test]
+async fn user_management_and_escalation_guards() {
+    let t = TestApp::new("users").await;
+    let root = t.user("root", password(), true).await;
+    let carol = t.user("carol", password(), false).await;
+    let (manager_cookie, csrf) = staff_cookie(
+        &t,
+        "manager",
+        &[
+            "auth.view_user",
+            "auth.change_user",
+            "core.view_repo",
+            "framework.change_apitoken",
+        ],
+    )
+    .await;
+    let manager = t
+        .app
+        .db
+        .collection::<mongodb::bson::Document>("auth_user")
+        .find_one(doc! {"username": "manager"})
+        .await
+        .unwrap()
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+    let get_as = |cookie: &str, url: &str| {
+        Request::get(url)
+            .header(header::HOST, "localhost")
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let page =
+        |id: mongodb::bson::oid::ObjectId| format!("/admin/auth/user/{}/permissions/", id.to_hex());
+
+    // The page: what the manager can and cannot grant.
+    let (s, _, body) = t.request(get_as(&manager_cookie, &page(carol.id))).await;
+    let html = unescape(&body);
+    assert_eq!(s, StatusCode::OK, "{html}");
+    assert!(html.contains("Permissions of carol"));
+    assert!(html.contains("Triager"), "roles are offered");
+    let (_, _, body) = t
+        .request(get_as(
+            &manager_cookie,
+            &format!("/admin/auth/user/{}/change/", carol.id.to_hex()),
+        ))
+        .await;
+    assert!(
+        unescape(&body).contains("/permissions/"),
+        "linked from the user's page"
+    );
+
+    // Granting what one holds works.
+    let form =
+        format!("csrfmiddlewaretoken={csrf}&role=&is_active=on&is_staff=on&perm=core.view_repo");
+    let (s, _, _) = t
+        .request(admin_post(&page(carol.id), &manager_cookie, form))
+        .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let d = user_doc(&t, carol.id).await;
+    assert_eq!(perms(&d), vec!["core.view_repo"]);
+    assert!(d.get_bool("is_staff").unwrap());
+
+    // Granting more than one holds does not.
+    let form = format!(
+        "csrfmiddlewaretoken={csrf}&role=&is_active=on&is_staff=on&perm=core.view_repo&perm=core.delete_repo"
+    );
+    let (s, _, body) = t
+        .request(admin_post(&page(carol.id), &manager_cookie, form))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(unescape(&body).contains("cannot grant permissions you do not have: core.delete_repo"));
+    assert_eq!(perms(&user_doc(&t, carol.id).await), vec!["core.view_repo"]);
+    let form = format!("csrfmiddlewaretoken={csrf}&role=Operator");
+    let (s, _, _) = t
+        .request(admin_post(&page(carol.id), &manager_cookie, form))
+        .await;
+    assert_eq!(s, StatusCode::OK, "nor through a role");
+
+    // Superusers are out of reach, through every door.
+    let (s, _, _) = t.request(get_as(&manager_cookie, &page(root.id))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = t
+        .request(get_as(
+            &manager_cookie,
+            &format!("/admin/auth/user/{}/password/", root.id.to_hex()),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = t
+        .request(admin_post(
+            &format!("/admin/auth/user/{}/change/", root.id.to_hex()),
+            &manager_cookie,
+            format!("csrfmiddlewaretoken={csrf}&username=root&is_active=on"),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // No self-promotion through the generic form.
+    let form = format!(
+        "csrfmiddlewaretoken={csrf}&username=manager&is_active=on&is_staff=on&is_superuser=on&permissions=auth.view_user%0Aauth.change_user%0Acore.view_repo%0Aframework.change_apitoken%0Acore.%2A"
+    );
+    let (s, _, body) = t
+        .request(admin_post(
+            &format!("/admin/auth/user/{}/change/", manager.to_hex()),
+            &manager_cookie,
+            form,
+        ))
+        .await;
+    let html = unescape(&body);
+    assert_eq!(s, StatusCode::OK, "{html}");
+    assert!(html.contains("Only a superuser can make someone a superuser"));
+    assert!(html.contains("core.*"));
+    let d = user_doc(&t, manager).await;
+    assert!(!d.get_bool("is_superuser").unwrap_or(false));
+    assert!(!perms(&d).contains(&"core.*".to_string()));
+
+    // Nor self-demotion (a locked-out admin).
+    let form = format!(
+        "csrfmiddlewaretoken={csrf}&role=&is_active=on&perm=auth.view_user&perm=auth.change_user"
+    );
+    let (s, _, body) = t
+        .request(admin_post(&page(manager), &manager_cookie, form))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(unescape(&body).contains("cannot remove your own staff status"));
+
+    // A token keeps its user.
+    let key = chitragupta::framework::auth::create_token(&t.app, manager, "ci")
+        .await
+        .unwrap();
+    let token = t
+        .app
+        .db
+        .collection::<mongodb::bson::Document>("framework_apitoken")
+        .find_one(doc! {"user_id": manager})
+        .await
+        .unwrap()
+        .unwrap();
+    let tid = token.get_object_id("_id").unwrap();
+    let (s, _, body) = t
+        .request(admin_post(
+            &format!("/admin/framework/apitoken/{}/change/", tid.to_hex()),
+            &manager_cookie,
+            format!(
+                "csrfmiddlewaretoken={csrf}&name=ci&user={}",
+                root.id.to_hex()
+            ),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(unescape(&body).contains("cannot be changed"));
+    let (s, v) = t
+        .json(get(
+            "/api/core/secret-scan-results/",
+            Some(&format!("Token {key}")),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // Bulk deactivation spares oneself and superusers.
+    let form = format!(
+        "csrfmiddlewaretoken={csrf}&action=deactivate&_selected_action={}&_selected_action={}&_selected_action={}",
+        root.id.to_hex(),
+        manager.to_hex(),
+        carol.id.to_hex()
+    );
+    let (s, _, _) = t
+        .request(admin_post("/admin/auth/user/", &manager_cookie, form))
+        .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert!(user_doc(&t, root.id).await.get_bool("is_active").unwrap());
+    assert!(user_doc(&t, manager).await.get_bool("is_active").unwrap());
+    assert!(!user_doc(&t, carol.id).await.get_bool("is_active").unwrap());
+
+    // A superuser applies a role.
+    let session = chitragupta::framework::auth::session::create(&t.app, root.id)
+        .await
+        .unwrap();
+    let root_cookie = format!("sessionid={}; csrftoken={csrf}", session.key);
+    let form = format!("csrfmiddlewaretoken={csrf}&role=Operator&is_active=on");
+    let (s, _, _) = t
+        .request(admin_post(&page(carol.id), &root_cookie, form))
+        .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let d = user_doc(&t, carol.id).await;
+    assert_eq!(perms(&d), vec!["core.*", "framework.run_task"]);
+    assert!(d.get_bool("is_staff").unwrap());
+    let (_, _, body) = t.request(get_as(&root_cookie, &page(carol.id))).await;
+    assert!(unescape(&body).contains("<dt>Role</dt><dd>Operator</dd>"));
+    set_user(&t, carol.id, doc! {"is_active": true}).await;
+    t.finish().await;
+}
+
+#[tokio::test]
+async fn repo_admin_counts_facets_and_actions() {
+    let t = TestApp::new("repoadmin").await;
+    let root = t.user("root", password(), true).await;
+    let session = chitragupta::framework::auth::session::create(&t.app, root.id)
+        .await
+        .unwrap();
+    let csrf = "a".repeat(32);
+    let cookie = format!("sessionid={}; csrftoken={csrf}", session.key);
+    let owner = t
+        .app
+        .objects(REPO_OWNER)
+        .unwrap()
+        .create(doc! {"name": "acme", "platform": "github"})
+        .await
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+    let mut repos = vec![];
+    for (name, private) in [("api", Some(true)), ("web", Some(false)), ("old", None)] {
+        let mut d = doc! {"name": name, "owner_id": owner,
+        "https_url": format!("https://github.com/acme/{name}.git"),
+        "ssh_url": format!("git@github.com:acme/{name}.git")};
+        if let Some(p) = private {
+            d.insert("is_private", p);
+        }
+        let id = t
+            .app
+            .objects(REPO)
+            .unwrap()
+            .create(d)
+            .await
+            .unwrap()
+            .get_object_id("_id")
+            .unwrap();
+        repos.push(id);
+    }
+    // A field the document lacks counts as false.
+    t.app
+        .objects(REPO)
+        .unwrap()
+        .collection()
+        .update_one(doc! {"_id": repos[2]}, doc! {"$unset": {"is_private": ""}})
+        .await
+        .unwrap();
+    for live in [true, false] {
+        t.app
+            .objects(SECRET_SCAN_RESULT)
+            .unwrap()
+            .create(
+                doc! {"repo_id": repos[1], "file_path": "a", "secret_type": "x",
+                "secret_value": "y", "is_verified": live},
+            )
+            .await
+            .unwrap();
+    }
+    chitragupta::core::repo_stats::refresh(&t.app, None)
+        .await
+        .unwrap();
+    let page = |url: &str| {
+        Request::get(url)
+            .header(header::HOST, "localhost")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    let (s, _, body) = t.request(page("/admin/core/repo/?o=-live_secrets")).await;
+    let html = unescape(&body);
+    assert_eq!(s, StatusCode::OK, "{html}");
+    let (web, api) = (
+        html.find(">acme/web<").or(html.find(">web<")),
+        html.find(">api<"),
+    );
+    assert!(web.is_some() && api.is_some(), "{html}");
+    assert!(web < api, "the riskiest repository comes first");
+    assert!(html.contains("By live secrets") || html.contains("Live secrets"));
+    assert!(
+        html.contains(r#"<span class="facet">2</span>"#),
+        "facet counts are shown"
+    );
+
+    let (_, _, body) = t.request(page("/admin/core/repo/?is_private=false")).await;
+    let html = unescape(&body);
+    assert!(
+        html.contains(">web<") && html.contains(">old<") && !html.contains(">api<"),
+        "{html}"
+    );
+    assert!(html.contains("Clear all filters"));
+
+    // Sorting by a hidden or sensitive field is ignored.
+    let (s, _, _) = t
+        .request(page("/admin/core/secretscanresult/?o=secret_value"))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // The repository page links to its open findings.
+    let (_, _, body) = t
+        .request(page(&format!(
+            "/admin/core/repo/{}/change/",
+            repos[1].to_hex()
+        )))
+        .await;
+    let html = unescape(&body);
+    assert!(html.contains("Open secrets (2)"), "{html}");
+    assert!(html.contains(&format!(
+        "/admin/core/secretscanresult/?repo={}&amp;is_rotated=false&amp;is_false_positive=false",
+        repos[1].to_hex()
+    )) || html.contains(&format!(
+        "/admin/core/secretscanresult/?repo={}&is_rotated=false&is_false_positive=false",
+        repos[1].to_hex()
+    )), "{html}");
+
+    // Actions queue work for the chosen repositories.
+    let before = t.app.queue.pending().await.unwrap();
+    let form = format!(
+        "csrfmiddlewaretoken={csrf}&action=scan&_selected_action={}&_selected_action={}",
+        repos[0].to_hex(),
+        repos[1].to_hex()
+    );
+    let (s, _, _) = t
+        .request(admin_post("/admin/core/repo/", &cookie, form))
+        .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert_eq!(t.app.queue.pending().await.unwrap(), before + 2);
+
+    // The dashboard takes a period.
+    let (s, v) = t
+        .json(get(
+            "/api/core/stats/?days=7",
+            Some(&basic("root", password())),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["trend"]["secrets"].as_array().unwrap().len(), 7);
+    assert_eq!(v["secrets"]["new_in_period"], 2);
+    let (_, v) = t
+        .json(get(
+            "/api/core/stats/?days=bogus",
+            Some(&basic("root", password())),
+        ))
+        .await;
+    assert_eq!(v["trend"]["secrets"].as_array().unwrap().len(), 30);
+    let (s, _, body) = t.request(page("/admin/dashboard/?days=90")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(unescape(&body).contains("Recent scans"));
+    t.finish().await;
+}
+
+#[tokio::test]
+async fn api_updates_keep_masked_secrets() {
+    let t = TestApp::new("putsecret").await;
+    staff_cookie(
+        &t,
+        "editor",
+        &["core.view_secretscanresult", "core.change_secretscanresult"],
+    )
+    .await;
+    let secret = sample_github_token();
+    let id = t
+        .app
+        .objects(SECRET_SCAN_RESULT)
+        .unwrap()
+        .create(doc! {"file_path": ".env", "secret_type": "github-token", "secret_value": &secret})
+        .await
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+    let url = format!("/api/core/secret-scan-results/{}/", id.to_hex());
+    let auth = basic("editor", password());
+    let (_, shown) = t.json(get(&url, Some(&auth))).await;
+    let mut body = shown.clone();
+    body["is_false_positive"] = json!(true);
+    let (s, v) = t.json(send_json("PUT", &url, Some(&auth), &body)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let d = t
+        .app
+        .objects(SECRET_SCAN_RESULT)
+        .unwrap()
+        .get(id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        d.get_str("secret_value").unwrap(),
+        secret,
+        "the mask is not saved"
+    );
+    assert!(d.get_bool("is_false_positive").unwrap());
     t.finish().await;
 }

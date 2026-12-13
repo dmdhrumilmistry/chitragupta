@@ -44,7 +44,12 @@ pub async fn exact_filter(
         .map_err(|e| e.to_string())?;
     let (_, field) = chain.last().unwrap();
     // `?field__isnull=true` style values for relations shown by the admin.
-    let cond = super::value::query_value(field, raw)?;
+    let cond = match super::value::query_value(field, raw)? {
+        // Documents written before the field existed have no value: they
+        // count as false, as the field's default says.
+        Bson::Boolean(false) => Bson::Document(doc! {"$ne": true}),
+        v => v,
+    };
     chain_filter(app, &chain, cond)
         .await
         .map_err(|e| e.to_string())
@@ -167,7 +172,10 @@ pub fn sort_doc(meta: &ModelMeta, ordering: &[impl AsRef<str>]) -> Document {
             Some(n) => (n, -1),
             None => (o, 1),
         };
+        // Never by hidden or secret values: the order would reveal them.
         if let Some(f) = meta.field_named(name)
+            && !f.hidden
+            && !f.sensitive
             && !d.contains_key(f.column)
         {
             d.insert(f.column, dir);

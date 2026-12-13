@@ -58,8 +58,51 @@ pub struct Settings {
 
     pub github: GitHubSettings,
     pub scan: ScanSettings,
+    pub alerts: AlertSettings,
 
     pub log_json: bool,
+}
+
+/// Which secret findings are announced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretAlerts {
+    /// Only secrets confirmed live.
+    Live,
+    /// Every new secret.
+    All,
+    Off,
+}
+
+/// Notifications of new findings (Slack, a generic webhook).
+#[derive(Debug, Clone)]
+pub struct AlertSettings {
+    /// Slack incoming webhook URL.
+    pub slack_webhook_url: Option<String>,
+    /// Generic webhook: receives a JSON list of new findings.
+    pub webhook_url: Option<String>,
+    /// Signs webhook bodies (`X-Chitragupta-Signature: sha256=<hmac>`).
+    pub webhook_secret: Option<String>,
+    /// Lowest vulnerability severity announced (`info` ... `critical`).
+    pub min_severity: String,
+    pub secrets: SecretAlerts,
+}
+
+impl Default for AlertSettings {
+    fn default() -> Self {
+        Self {
+            slack_webhook_url: None,
+            webhook_url: None,
+            webhook_secret: None,
+            min_severity: "high".into(),
+            secrets: SecretAlerts::Live,
+        }
+    }
+}
+
+impl AlertSettings {
+    pub fn enabled(&self) -> bool {
+        self.slack_webhook_url.is_some() || self.webhook_url.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -94,6 +137,7 @@ pub struct ScanSettings {
 
 /// The default beat schedule, the same times as the Celery deployment (UTC).
 pub const DEFAULT_SCHEDULE: &[(&str, &str, &str)] = &[
+    ("refresh_repo_stats", "refresh_repo_stats", "0 4 * * *"),
     ("sync_user_repos", "sync_user_repos", "0 0 * * *"),
     (
         "sync_github_org_users",
@@ -110,6 +154,21 @@ pub const DEFAULT_SCHEDULE: &[(&str, &str, &str)] = &[
         "sync_dependabot_alerts",
         "sync_dependabot_alerts",
         "0 2 * * *",
+    ),
+    (
+        "sync_code_scanning_alerts",
+        "sync_code_scanning_alerts",
+        "15 2 * * *",
+    ),
+    (
+        "sync_secret_scanning_alerts",
+        "sync_secret_scanning_alerts",
+        "30 2 * * *",
+    ),
+    (
+        "reverify_open_secrets",
+        "reverify_open_secrets",
+        "0 3 * * *",
     ),
 ];
 
@@ -284,6 +343,31 @@ impl Settings {
                 exclude_detectors: list(&["KUBERA_EXCLUDE_DETECTORS"], ""),
                 exclude_paths: list(&["SCAN_EXCLUDE_PATHS"], ""),
             },
+            alerts: AlertSettings {
+                slack_webhook_url: var(&["ALERT_SLACK_WEBHOOK_URL"]),
+                webhook_url: var(&["ALERT_WEBHOOK_URL"]),
+                webhook_secret: var(&["ALERT_WEBHOOK_SECRET"]),
+                min_severity: {
+                    let v = var(&["ALERT_MIN_SEVERITY"])
+                        .unwrap_or_else(|| "high".into())
+                        .to_ascii_lowercase();
+                    anyhow::ensure!(
+                        ["info", "low", "medium", "high", "critical"].contains(&v.as_str()),
+                        "ALERT_MIN_SEVERITY must be info, low, medium, high or critical"
+                    );
+                    v
+                },
+                secrets: match var(&["ALERT_SECRETS"])
+                    .unwrap_or_else(|| "live".into())
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "live" => SecretAlerts::Live,
+                    "all" => SecretAlerts::All,
+                    "off" => SecretAlerts::Off,
+                    _ => anyhow::bail!("ALERT_SECRETS must be live, all or off"),
+                },
+            },
             log_json: var(&["LOG_FORMAT"]).is_some_and(|v| v.eq_ignore_ascii_case("json")),
         })
     }
@@ -327,6 +411,7 @@ impl Settings {
                 exclude_detectors: vec![],
                 exclude_paths: vec![],
             },
+            alerts: AlertSettings::default(),
             log_json: false,
         }
     }
