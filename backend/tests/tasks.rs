@@ -410,3 +410,174 @@ async fn worker_runs_queued_tasks() {
     w.await.unwrap().unwrap();
     t.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn github_security_alerts_and_notifications() {
+    let gh = MockServer::start().await;
+    let hooks = MockServer::start().await;
+    let secret = sample_github_token();
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/api/code-scanning/alerts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"number": 1, "state": "open", "html_url": "https://github.com/acme/api/security/code-scanning/1",
+             "rule": {"id": "py/sql-injection", "severity": "error", "security_severity_level": "critical",
+                      "description": "SQL query built from user-controlled sources", "tags": ["external/cwe/cwe-089"]},
+             "tool": {"name": "CodeQL"},
+             "most_recent_instance": {"location": {"path": "app/db.py", "start_line": 40}, "message": {"text": "m"}}},
+            {"number": 2, "state": "open", "rule": {"severity": "note", "description": "Unused import"},
+             "tool": {"name": "CodeQL"}, "most_recent_instance": {"location": {"path": "a.py", "start_line": 1}}}
+        ])))
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/api/secret-scanning/alerts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"number": 5, "state": "open", "secret_type": "github_personal_access_token",
+             "secret_type_display_name": "GitHub Personal Access Token", "secret": &secret, "validity": "active",
+             "html_url": "https://github.com/acme/api/security/secret-scanning/5"}
+        ])))
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/api/secret-scanning/alerts/5/locations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"type": "commit", "details": {"path": "config/.env", "start_line": 3, "commit_sha": "abc123"}}
+        ])))
+        .expect(1)
+        .mount(&gh)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/slack"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&hooks)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&hooks)
+        .await;
+
+    let (gh_uri, hooks_uri) = (gh.uri(), hooks.uri());
+    let t = TestApp::with(
+        "ghas",
+        |s| {
+            s.github.api_url = gh_uri;
+            s.github.token = Some("test-token".into());
+            s.alerts.slack_webhook_url = Some(format!("{hooks_uri}/slack"));
+            s.alerts.webhook_url = Some(format!("{hooks_uri}/hook"));
+            s.alerts.webhook_secret = Some("shh".into());
+        },
+        |_| {},
+    )
+    .await;
+    let owner = t
+        .app
+        .objects(REPO_OWNER)
+        .unwrap()
+        .collection()
+        .insert_one(doc! {"name": "acme", "platform": "github", "is_organization": true})
+        .await
+        .unwrap()
+        .inserted_id;
+    let repo = t
+        .app
+        .objects(REPO)
+        .unwrap()
+        .create(doc! {"https_url": "https://github.com/acme/api.git", "ssh_url": "git@github.com:acme/api.git",
+                      "owner_id": owner, "name": "api"})
+        .await
+        .unwrap();
+    let repo_id = repo.get_object_id("_id").unwrap();
+    let asset = t
+        .app
+        .objects(ASSET)
+        .unwrap()
+        .find_one(doc! {"repo_id": repo_id})
+        .await
+        .unwrap()
+        .unwrap();
+    let asset_pk = asset.get_object_id("_id").unwrap().to_hex();
+
+    let out = run(
+        &t,
+        "fetch_code_scanning_alerts",
+        json!({"asset_pk": &asset_pk}),
+    )
+    .await;
+    assert_eq!(out["created_vulns_count"], 2, "{out}");
+    assert_eq!(
+        out["alerts_sent"], 1,
+        "only the critical alert is announced: {out}"
+    );
+    let v = t
+        .app
+        .objects(VULNERABILITY)
+        .unwrap()
+        .find_one(doc! {"source": "codeql", "external_id": "github:acme/api#code-scanning/1"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(v.get_str("severity").unwrap(), "critical");
+    assert_eq!(v.get_i64("line_number").unwrap(), 40);
+    // Imported again: nothing new, nothing announced.
+    let out = run(
+        &t,
+        "fetch_code_scanning_alerts",
+        json!({"asset_pk": &asset_pk}),
+    )
+    .await;
+    assert_eq!(out["existing_vulns_count"], 2);
+    assert_eq!(out["alerts_sent"], 0);
+
+    let pk = repo_id.to_hex();
+    let out = run(&t, "fetch_secret_scanning_alerts", json!({"repo_pk": &pk})).await;
+    assert_eq!(out["created"], 1, "{out}");
+    assert_eq!(out["alerts_sent"], 1);
+    let out = run(&t, "fetch_secret_scanning_alerts", json!({"repo_pk": &pk})).await;
+    assert_eq!(out["existing"], 1, "the location is asked once: {out}");
+    let r = t
+        .app
+        .objects(SECRET_SCAN_RESULT)
+        .unwrap()
+        .find_one(doc! {"source": "github"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.get_str("file_path").unwrap(), "config/.env");
+    assert_eq!(r.get_str("secret_value").unwrap(), secret);
+    assert!(r.get_bool("is_verified").unwrap());
+
+    // What reached Slack and the webhook: no raw secret, a valid signature.
+    let received = hooks.received_requests().await.unwrap();
+    assert_eq!(received.len(), 4, "two batches, two channels each");
+    for req in &received {
+        let body = String::from_utf8_lossy(&req.body);
+        assert!(
+            !body.contains(&secret),
+            "a secret leaked into a notification: {body}"
+        );
+        if req.url.path() == "/hook" {
+            let sig = req
+                .headers
+                .get("x-chitragupta-signature")
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert_eq!(sig, chitragupta::core::alerts::signature("shh", &req.body));
+            let v: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(v["event"], "chitragupta.findings");
+        }
+    }
+    let slack: Vec<Value> = received
+        .iter()
+        .filter(|r| r.url.path() == "/slack")
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(slack[0]["text"], "Chitragupta: 1 new vulnerability");
+    assert_eq!(slack[1]["text"], "Chitragupta: 1 new secret");
+
+    // Without Advanced Security: reported, not an error.
+    let out = run(&t, "sync_code_scanning_alerts", json!({})).await;
+    assert_eq!(out["total_repos_triggered"], 1);
+    t.finish().await;
+}

@@ -7,11 +7,15 @@ use anyhow::{Context, Result};
 use mongodb::bson::{self, Bson, Document, doc, oid::ObjectId};
 use serde_json::{Value, json};
 
+use super::alerts::{self, Alert, Kind};
 use super::models::{
-    self, ASSET, REPO, REPO_OWNER, RefTip, Repo, RepoOwner, SECRET_SCAN_RESULT, VULNERABILITY,
+    self, REPO, REPO_OWNER, RefTip, Repo, RepoOwner, SECRET_SCAN_RESULT, VULNERABILITY,
 };
 use super::scanner::{self, GitScan};
 use super::services;
+use super::sources::{
+    RepoCtx, sync_assets, unavailable, upsert_vulnerability, vulnerability_alert,
+};
 use crate::framework::App;
 use crate::framework::orm::Model;
 use crate::framework::orm::value::now;
@@ -93,15 +97,15 @@ pub fn register(t: &mut TaskRegistry) {
             json!(true),
             "true: organizations' repositories; false: users'",
         )],
-        sync_dependabot_alerts,
+        |app, kw| async move { sync_assets(app, kw, FETCH_DEPENDABOT).await },
     );
 }
 
-fn oid(kw: &Kwargs, name: &str) -> Result<Option<ObjectId>> {
+pub(crate) fn oid(kw: &Kwargs, name: &str) -> Result<Option<ObjectId>> {
     Ok(ObjectId::parse_str(kw.str_arg(name)?).ok())
 }
 
-fn not_found(reason: &str) -> Value {
+pub(crate) fn not_found(reason: &str) -> Value {
     json!({"ok": false, "reason": reason})
 }
 
@@ -198,7 +202,7 @@ fn baseline_of(repo: &Repo) -> Option<BTreeMap<String, String>> {
         .then(|| BTreeMap::from([("legacy".to_string(), repo.latest_commit_sha.clone())]))
 }
 
-fn parse_date(s: &str) -> Option<bson::DateTime> {
+pub(crate) fn parse_date(s: &str) -> Option<bson::DateTime> {
     chrono::DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|d| bson::DateTime::from_chrono(d.with_timezone(&chrono::Utc)))
@@ -227,6 +231,7 @@ pub fn result_columns(f: &kubera::finding::Finding) -> Result<(Document, Documen
         "is_verified": scanner::is_live(f),
         "verification_status": status,
         "secret_type": &f.detector,
+        "source": "kubera",
         "secret_value": scanner::primary_secret(f),
         "secret_value_rawv2": rawv2,
         "secret_parts": bson::to_bson(&f.secret)?,
@@ -295,6 +300,7 @@ async fn scan_locked(
 
     let results = app.objects(SECRET_SCAN_RESULT)?;
     let (mut found, mut created, mut live, mut errors) = (0, 0, 0, 0);
+    let mut new: Vec<&kubera::finding::Finding> = Vec::new();
     for f in &outcome.findings {
         if only_verified && !scanner::is_live(f) {
             continue;
@@ -308,7 +314,10 @@ async fn scan_locked(
         }
         .await;
         match saved {
-            Ok((_, true)) => created += 1,
+            Ok((_, true)) => {
+                created += 1;
+                new.push(f);
+            }
             Ok(_) => {}
             Err(e) => {
                 errors += 1;
@@ -336,6 +345,16 @@ async fn scan_locked(
         set.insert("latest_commit_sha", head);
     }
     Repo::objects(&app).update(repo.id, set).await?;
+    let alerted = if new.is_empty() || !app.settings.alerts.enabled() {
+        0
+    } else {
+        let owner = RepoOwner::objects(&app).get(repo.owner_id).await?;
+        let full = match owner {
+            Some(o) => format!("{}/{}", o.name, repo.name),
+            None => repo.name.clone(),
+        };
+        alerts::notify(&app, new.iter().map(|f| secret_alert(f, &full)).collect()).await
+    };
     tracing::info!(
         repo = %repo.https_url,
         commits = outcome.commits_scanned,
@@ -352,7 +371,23 @@ async fn scan_locked(
         "created": created,
         "verified": live,
         "errors": errors,
+        "alerts_sent": alerted,
     }))
+}
+
+/// The alert announcing a new Kubera finding.
+pub fn secret_alert(f: &kubera::finding::Finding, repository: &str) -> Alert {
+    let loc = &f.location;
+    Alert {
+        kind: Kind::Secret,
+        severity: f.severity.to_string(),
+        title: f.name.clone(),
+        repository: repository.to_string(),
+        location: loc.path.as_ref().map(|p| format!("{p}:{}", loc.line)),
+        link: loc.link.clone(),
+        source: "kubera".into(),
+        live: Some(scanner::is_live(f)),
+    }
 }
 
 async fn sync_github_org_users(app: App, _: Kwargs) -> Result<Value> {
@@ -426,7 +461,8 @@ async fn sync_owner_repos(app: App, organizations: bool) -> Result<Value> {
 
 /// States a person sets while triaging; GitHub reporting the alert as still
 /// open does not undo them.
-const TRIAGE_STATES: &[&str] = &["false_positive", "rotated", "in_progress", "accepted_risk"];
+pub(crate) const TRIAGE_STATES: &[&str] =
+    &["false_positive", "rotated", "in_progress", "accepted_risk"];
 
 fn severity_of(alert: &Value) -> &str {
     let s = alert
@@ -459,7 +495,7 @@ fn cvss_of(alert: &Value) -> (Option<f64>, Option<String>) {
     (None, None)
 }
 
-fn str_at(v: &Value, p: &str) -> Option<String> {
+pub(crate) fn str_at(v: &Value, p: &str) -> Option<String> {
     v.pointer(p).and_then(Value::as_str).map(str::to_string)
 }
 
@@ -525,55 +561,33 @@ pub fn alert_columns(alert: &Value) -> Result<Document> {
 }
 
 async fn fetch_dependabot_alerts(app: App, kw: Kwargs) -> Result<Value> {
-    let Some(id) = oid(&kw, "asset_pk")? else {
-        return Ok(not_found("asset_not_found"));
+    let ctx = match RepoCtx::from_asset(&app, &kw).await? {
+        Ok(c) => c,
+        Err(v) => return Ok(v),
     };
-    let Some(asset) = models::Asset::objects(&app).get(id).await? else {
-        return Ok(not_found("asset_not_found"));
-    };
-    let Some(repo_id) = asset.repo_id else {
-        return Ok(json!({"ok": false, "reason": "no_repo"}));
-    };
-    let Some(repo) = Repo::objects(&app).get(repo_id).await? else {
-        return Ok(json!({"ok": false, "reason": "no_repo"}));
-    };
-    if repo.platform != "github" {
-        return Ok(json!({"ok": false, "reason": "not_github"}));
-    }
-    let Some(owner) = RepoOwner::objects(&app).get(repo.owner_id).await? else {
-        return Ok(json!({"ok": false, "reason": "no_owner"}));
-    };
+    let asset = ctx.asset.as_ref().expect("from an asset");
     let gh = services::github(&app).await?;
-    let alerts = match gh.dependabot_alerts(&owner.name, &repo.name).await {
+    let alerts = match gh.dependabot_alerts(&ctx.owner.name, &ctx.repo.name).await {
         Ok(a) => a,
         // Dependabot disabled, archived repository or no access.
-        Err(e)
-            if e.downcast_ref::<super::github::ApiError>()
-                .is_some_and(|a| matches!(a.status, 403 | 404)) =>
-        {
-            return Ok(
-                json!({"ok": false, "reason": "alerts_unavailable", "error": e.to_string()}),
-            );
-        }
-        Err(e) => return Err(e),
+        Err(e) => return unavailable(&e).ok_or(e),
     };
     let vulns = app.objects(VULNERABILITY)?;
     let (mut created, mut existing, mut errors) = (0, 0, 0);
+    let mut new = Vec::new();
     for alert in &alerts {
         let res = async {
             let ghsa =
                 str_at(alert, "/security_advisory/ghsa_id").context("alert without a GHSA id")?;
-            let external_id = format!("{}:{}/{}@{ghsa}", repo.platform, owner.name, repo.name);
+            let external_id = format!("{}:{}@{ghsa}", ctx.repo.platform, ctx.full_name());
             let lookup =
                 doc! {"asset_id": asset.id, "source": "dependabot", "external_id": external_id};
-            let mut cols = alert_columns(alert)?;
-            if let Some(cur) = vulns.find_one(lookup.clone()).await?
-                && TRIAGE_STATES.contains(&cur.get_str("state").unwrap_or(""))
-                && cols.get_str("state") == Ok("open")
-            {
-                cols.remove("state");
+            let cols = alert_columns(alert)?;
+            let is_new = upsert_vulnerability(&vulns, lookup, cols.clone()).await?;
+            if is_new && cols.get_str("state").unwrap_or("open") == "open" {
+                new.push(vulnerability_alert(&ctx, "dependabot", &cols));
             }
-            Ok::<_, anyhow::Error>(vulns.update_or_create(lookup, cols).await?.1)
+            Ok::<_, anyhow::Error>(is_new)
         }
         .await;
         match res {
@@ -585,33 +599,14 @@ async fn fetch_dependabot_alerts(app: App, kw: Kwargs) -> Result<Value> {
             }
         }
     }
+    let alerted = alerts::notify(&app, new).await;
     Ok(json!({
         "ok": true,
         "created_vulns_count": created,
         "existing_vulns_count": existing,
         "errors_count": errors,
+        "alerts_sent": alerted,
     }))
-}
-
-async fn sync_dependabot_alerts(app: App, kw: Kwargs) -> Result<Value> {
-    let organizations = kw.bool_arg("organization_only")?;
-    let owners = app
-        .objects(REPO_OWNER)?
-        .ids(doc! {"is_organization": organizations})
-        .await?;
-    let repos = app
-        .objects(REPO)?
-        .ids(doc! {"owner_id": {"$in": owners}, "platform": "github"})
-        .await?;
-    let assets = app
-        .objects(ASSET)?
-        .ids(doc! {"repo_id": {"$in": repos}})
-        .await?;
-    for id in &assets {
-        let id = id.as_object_id().context("asset id")?.to_hex();
-        app.delay(FETCH_DEPENDABOT, json!({"asset_pk": id})).await?;
-    }
-    Ok(json!({"ok": true, "total_repos_triggered": assets.len()}))
 }
 
 #[cfg(test)]

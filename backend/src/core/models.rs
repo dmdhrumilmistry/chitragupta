@@ -23,6 +23,9 @@ pub const PLATFORMS: &[(&str, &str)] = &[
     // ("bitbucket", "Bitbucket"),
 ];
 
+pub const SECRET_SOURCES: &[(&str, &str)] =
+    &[("kubera", "Kubera"), ("github", "GitHub secret scanning")];
+
 pub const VERIFICATION_STATUSES: &[(&str, &str)] = &[
     ("verified", "Live"),
     ("invalid", "Invalid"),
@@ -239,6 +242,13 @@ pub fn register(b: &mut AppBuilder) {
                     .help("The line at the commit on GitHub."),
             )
             .field(Field::json("secret_parts").optional().read_only().sensitive())
+            .field(
+                Field::char("source", 30)
+                    .optional()
+                    .read_only()
+                    .choices(SECRET_SOURCES)
+                    .help("What found the secret."),
+            )
             .ordering(&["-created_at"])
             .index(&["repo", "fingerprint"])
             .display(|d| format!("SecretScanResult({}, {})", s(d, "file_path"), s(d, "secret_type")))
@@ -267,6 +277,7 @@ pub fn register(b: &mut AppBuilder) {
                     "created_at",
                     "is_false_positive",
                     "is_rotated",
+                    "source",
                 ],
                 list_per_page: 100,
                 ..Default::default()
@@ -283,6 +294,7 @@ pub fn register(b: &mut AppBuilder) {
                     "is_false_positive",
                     "is_rotated",
                     "fingerprint",
+                    "source",
                 ],
                 expand: vec!["repo"],
                 cache: true,

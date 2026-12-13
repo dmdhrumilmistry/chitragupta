@@ -284,6 +284,43 @@ impl GitHub {
             .await
     }
 
+    /// Every code scanning alert of a repository (all states and tools).
+    pub async fn code_scanning_alerts(&self, owner: &str, repo: &str) -> Result<Vec<Value>> {
+        self.paginate(&format!(
+            "/repos/{}/{}/code-scanning/alerts",
+            seg(owner),
+            seg(repo)
+        ))
+        .await
+    }
+
+    /// Every secret scanning alert of a repository, with the secret.
+    pub async fn secret_scanning_alerts(&self, owner: &str, repo: &str) -> Result<Vec<Value>> {
+        self.paginate(&format!(
+            "/repos/{}/{}/secret-scanning/alerts",
+            seg(owner),
+            seg(repo)
+        ))
+        .await
+    }
+
+    /// The first place a secret scanning alert's secret was found.
+    pub async fn secret_scanning_location(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+    ) -> Result<Option<Value>> {
+        let v = self
+            .get_json(&format!(
+                "/repos/{}/{}/secret-scanning/alerts/{number}/locations?per_page=1",
+                seg(owner),
+                seg(repo)
+            ))
+            .await?;
+        Ok(v.as_array().and_then(|a| a.first()).cloned())
+    }
+
     /// Every Dependabot alert of a repository (all states).
     pub async fn dependabot_alerts(&self, owner: &str, repo: &str) -> Result<Vec<Value>> {
         self.paginate(&format!(

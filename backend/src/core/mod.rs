@@ -2,9 +2,11 @@
 //! results and vulnerabilities; GitHub sync, Kubera secret scanning and
 //! Dependabot import as background tasks; the `/api/core/` endpoints.
 
+pub mod alerts;
 pub mod github;
 pub mod models;
 pub mod scanner;
+pub mod sources;
 pub mod tasks;
 pub mod views;
 
@@ -21,6 +23,7 @@ use crate::framework::{App, AppBuilder};
 pub fn install(b: &mut AppBuilder) {
     models::register(b);
     tasks::register(&mut b.tasks);
+    sources::register(&mut b.tasks);
     b.signals
         .connect(Signal::PostSave, models::REPO_OWNER, owner_saved);
     b.signals
