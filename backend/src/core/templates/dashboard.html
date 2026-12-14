@@ -4,7 +4,7 @@
   {% for i in items %}
   <tr>
     <th scope="row">{% if base_url and i.name != "unknown" %}<a href="{{ base_url }}{{ param }}={{ i.name|urlencode }}">{{ i.name }}</a>{% elif i.id %}<a href="/admin/core/repo/{{ i.id }}/change/">{{ i.name }}</a>{% else %}{{ i.name }}{% endif %}</th>
-    <td class="bar"><span style="width: {{ i.pct }}%" title="{{ i.name }}: {{ i.count }}"></span></td>
+    <td class="bar">{% if i.count %}<span style="width: {{ i.pct }}%" title="{{ i.name }}: {{ i.count }}"></span>{% endif %}</td>
     <td class="num">{{ i.count }}{% if extra and i[extra] %} <span class="flag">{{ i[extra] }} {{ extra_label }}</span>{% endif %}</td>
   </tr>
   {% else %}
@@ -22,8 +22,8 @@
 <table class="bars">{% for d in days if d.count %}<tr><th scope="row">{{ d.date }}</th><td class="num">{{ d.count }}</td></tr>{% else %}<tr><td class="empty">None.</td></tr>{% endfor %}</table>
 </details>
 {% endmacro %}
+{% block tools %}<span class="label">Period</span><span class="periods">{% for p in periods %}<a href="{{ p.url }}" class="{{ 'selected' if p.selected }}"{% if p.selected %} aria-current="true"{% endif %}>{{ p.days }} days</a>{% endfor %}</span>{% endblock %}
 {% block content %}
-<div class="object-tools periods">Period: {% for p in periods %}<a href="{{ p.url }}" class="{{ 'selected' if p.selected }}">{{ p.days }} days</a>{% endfor %}</div>
 <div class="tiles">
   <a class="tile" href="/admin/core/repo/">
     <span class="label">Repositories scanned</span>
@@ -48,6 +48,36 @@
 </div>
 
 <div class="panels">
+  <section class="module panel">
+    <h2>Remediation</h2>
+    <div class="figure-row">
+      <div><div class="big-figure">{% if secrets.mean_days_to_rotate is not none %}{{ secrets.mean_days_to_rotate }}<small class="small"> days</small>{% else %}—{% endif %}</div><div class="label">mean time to rotate, last {{ trend.days }} days</div></div>
+      <div><div class="big-figure">{{ secrets.rotated_in_period }}</div><div class="label">rotated in {{ trend.days }} days</div></div>
+    </div>
+    <h3>How long open secrets have been open</h3>
+    <table class="bars">
+      {% for a in secrets.age %}
+      <tr>
+        <th scope="row">{% if a.range %}<a href="/admin/core/secretscanresult/?is_rotated=false&amp;is_false_positive=false&amp;created_at__range={{ a.range }}">{{ a.name }}</a>{% else %}{{ a.name }}{% endif %}</th>
+        <td class="bar">{% if a.count %}<span style="width: {{ a.pct }}%" title="{{ a.name }}: {{ a.count }}"></span>{% endif %}</td>
+        <td class="num">{{ a.count }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+  </section>
+  <section class="module panel">
+    <h2>Live the longest</h2>
+    <ol class="oldest">
+      {% for s in secrets.oldest_live %}
+      <li>
+        <div><a href="/admin/core/secretscanresult/{{ s.id }}/change/">{{ s.secret_type }}</a><div class="where">{{ s.repository or "(no repository)" }} · {{ s.file_path }}</div></div>
+        <span class="age">{{ s.age_days }} day{{ s.age_days|pluralize }}</span>
+      </li>
+      {% else %}
+      <li class="empty">No live secrets. Nothing confirmed live is waiting for rotation.</li>
+      {% endfor %}
+    </ol>
+  </section>
   <section class="module panel">
     <h2>Open secrets by repository</h2>
     {{ bars(secrets.top_repositories, extra="live", extra_label="live") }}

@@ -1,6 +1,6 @@
 {% extends "base.html" %}
+{% block tools %}<a href="{{ target.change_url }}">Edit details</a><a href="{{ target.password_url }}">Change password</a><a href="{{ target.tokens_url }}">API tokens ({{ target.tokens }})</a><a href="{{ target.change_url|replace('/change/', '/history/') }}">History</a>{% endblock %}
 {% block content %}
-<div class="object-tools"><a href="{{ target.change_url }}">Edit details</a><a href="{{ target.password_url }}">Change password</a><a href="{{ target.tokens_url }}">API tokens ({{ target.tokens }})</a></div>
 {% if errors %}<div class="errornote">{% for e in errors %}<p>{{ e }}</p>{% endfor %}</div>{% endif %}
 <form method="post" action="{{ action_url }}" class="perm-form">
   <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
@@ -36,7 +36,7 @@
   </div>
   <section class="module panel">
     <h2>Permissions{% if target.is_superuser %} <span class="help">(a superuser has all of them regardless)</span>{% endif %}</h2>
-    <table class="perm-grid">
+    <div class="perm-scroll"><table class="perm-grid">
       <thead><tr><th>Model</th><th>View</th><th>Add</th><th>Change</th><th>Delete</th><th>Other</th></tr></thead>
       {% for a in apps %}
       <tbody>
@@ -56,22 +56,10 @@
         <tr><th scope="row" colspan="5">{{ c.label }}</th><td><input type="checkbox" name="perm" value="{{ c.perm }}" aria-label="{{ c.perm }}" {{ "checked" if c.checked }} {{ "disabled" if c.locked }}></td></tr>
         {% endfor %}
       </tbody>
-    </table>
+    </table></div>
     {% if other %}<p class="help">Also kept: {% for p in other %}<code>{{ p }}</code><input type="hidden" name="other" value="{{ p }}"> {% endfor %}</p>{% endif %}
     <p class="help">Greyed-out boxes are permissions you do not have yourself, so you cannot grant them.</p>
   </section>
   <div class="submit-row"><input type="submit" value="Save" class="default"></div>
 </form>
-<script>
-// Picking a role previews its permissions in the grid.
-for (const r of document.querySelectorAll('input[name=role][data-perms]')) {
-  r.addEventListener('change', () => {
-    const want = new Set(r.dataset.perms.split(' '));
-    for (const c of document.querySelectorAll('.perm-grid input[name=perm]')) c.checked = want.has(c.value);
-  });
-}
-for (const c of document.querySelectorAll('.perm-grid input[name=perm]')) {
-  c.addEventListener('change', () => { document.querySelector('input[name=role][value=""]').checked = true; });
-}
-</script>
 {% endblock %}

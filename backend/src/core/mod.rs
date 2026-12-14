@@ -5,6 +5,7 @@
 pub mod alerts;
 pub mod dashboard;
 pub mod github;
+pub mod ignore;
 pub mod models;
 pub mod repo_actions;
 pub mod repo_stats;
@@ -26,6 +27,7 @@ use crate::framework::{App, AppBuilder};
 
 pub fn install(b: &mut AppBuilder) {
     models::register(b);
+    ignore::register(b);
     tasks::register(&mut b.tasks);
     sources::register(&mut b.tasks);
     triage::register(&mut b.tasks);

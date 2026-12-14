@@ -109,7 +109,9 @@ async fn readonly_display(ctx: &Ctx, f: &Field, v: &Bson) -> (String, Option<Str
     if f.sensitive && !ctx.user.is_superuser {
         s = crate::framework::api::redact(&s);
     }
-    (s, None)
+    let link =
+        (matches!(f.kind, FieldKind::Url { .. }) && super::is_web_url(&s)).then(|| s.clone());
+    (s, link)
 }
 
 fn is_user(meta: &ModelMeta) -> bool {
@@ -227,6 +229,7 @@ pub async fn render_form(
                     tools.push(json!({"label": label, "url": url}));
                 }
             }
+            tools.push(json!({"label": "History", "url": format!("{}{}/history/", list_url(meta), id.to_hex())}));
             (format!("{verb} {}", meta.verbose_name), name, tools, delete)
         }
         None => (
@@ -421,6 +424,7 @@ pub async fn save(
         }
     }
     let objects = Objects::new(ctx.app.clone(), meta.clone());
+    let set_for_log = set.clone();
     let saved = match existing {
         Some(d) => objects
             .update(d.get_object_id("_id").unwrap(), set)
@@ -442,6 +446,22 @@ pub async fn save(
     };
     let id = saved.get_object_id("_id").unwrap();
     let name = meta.str_of(&saved);
+    let (action, note) = match existing {
+        Some(d) => (
+            crate::framework::audit::CHANGE,
+            crate::framework::audit::changed_fields(meta, d, &set_for_log),
+        ),
+        None => (crate::framework::audit::ADD, "Added.".to_string()),
+    };
+    crate::framework::audit::record(
+        &ctx.app,
+        &ctx.user.username,
+        meta,
+        Some((id, name.clone())),
+        action,
+        note,
+    )
+    .await;
     let verb = if existing.is_some() {
         "changed"
     } else {

@@ -302,10 +302,20 @@ pub(super) async fn permissions_save(
         return render(&ctx, &meta, &d, &problems).await;
     }
     let oid = d.get_object_id("_id").map_err(server_error)?;
+    let note = permission_change(&d, &set, form.get("role").unwrap_or_default());
     Objects::new(app.clone(), meta.clone())
         .update(oid, set)
         .await
         .map_err(server_error)?;
+    crate::framework::audit::record(
+        &app,
+        &ctx.user.username,
+        &meta,
+        Some((oid, d.get_str("username").unwrap_or_default().to_string())),
+        "permissions",
+        note,
+    )
+    .await;
     ctx.message(
         "success",
         format!(
@@ -315,4 +325,42 @@ pub(super) async fn permissions_save(
     )
     .await;
     Ok(Redirect::to(&page_url(&id)).into_response())
+}
+
+/// What a permissions save changed, for the audit log.
+fn permission_change(before: &Document, set: &Document, role: &str) -> String {
+    let list = |d: &Document| -> BTreeSet<String> {
+        d.get_array("permissions")
+            .map(|a| {
+                a.iter()
+                    .filter_map(|b| b.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (old, new) = (list(before), list(set));
+    let mut parts = Vec::new();
+    if !role.is_empty() {
+        parts.push(format!("Role {role}."));
+    }
+    let added: Vec<_> = new.difference(&old).cloned().collect();
+    let removed: Vec<_> = old.difference(&new).cloned().collect();
+    if !added.is_empty() {
+        parts.push(format!("Granted {}.", added.join(", ")));
+    }
+    if !removed.is_empty() {
+        parts.push(format!("Revoked {}.", removed.join(", ")));
+    }
+    for flag in ["is_active", "is_staff", "is_superuser"] {
+        if let Ok(v) = set.get_bool(flag)
+            && before.get_bool(flag).unwrap_or(false) != v
+        {
+            parts.push(format!("{flag} set to {v}."));
+        }
+    }
+    if parts.is_empty() {
+        "No changes.".into()
+    } else {
+        parts.join(" ")
+    }
 }

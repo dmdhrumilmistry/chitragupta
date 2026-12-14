@@ -31,6 +31,13 @@ and a task scheduler, on MongoDB and Redis.
   accepted risk, in progress, reopen, re-verify) record who triaged what.
   Every night the open secrets are verified again: a secret that was live and
   is now rejected is closed as rotated, one that has become live is announced.
+- **Ignore rules**: a rule names a path glob (`tests/**`, `**/*.example`;
+  a single `*` stays within a directory), a Kubera detector and/or a
+  repository. New findings that match an active rule are closed as false
+  positives by the rule (`triaged_by = "ignore rule: <name>"`) and are not
+  announced, both from scans and from GitHub secret scanning imports. The
+  admin action "Close the open secrets these rules match" applies rules to
+  findings already open; each rule counts the findings it has closed.
 - **Alerts**: new findings at or above `ALERT_MIN_SEVERITY` go to a Slack
   incoming webhook and/or a JSON webhook signed with HMAC-SHA256
   (`X-Chitragupta-Signature: sha256=<hex>`). Secret values are never sent,
@@ -46,8 +53,11 @@ and a task scheduler, on MongoDB and Redis.
   repositories, open and live secrets, new and rotated secrets, open
   vulnerabilities by severity, the riskiest repositories and detectors, the
   latest scans, and trends over 7, 30 or 90 days (`?days=`); the same
-  numbers as JSON at `/api/core/stats/?days=`. Every number links to the
-  list it counts.
+  numbers as JSON at `/api/core/stats/?days=`. Remediation numbers: the
+  mean days from finding to rotation, how long open secrets have been open
+  (under a week, 1 to 4 weeks, 1 to 3 months, over 3 months) and the live
+  secrets open longest. Every number links to the list it counts, and a
+  finding links to its line on GitHub.
 - **Users and permissions**: each user has a permissions page
   (`/admin/auth/user/<id>/permissions/`) with a grid of view, add, change and
   delete permissions per model, "everything in app" (`core.*`), the right to
@@ -55,6 +65,14 @@ and a task scheduler, on MongoDB and Redis.
   be activated and deactivated in bulk. Staff can grant only permissions they
   hold themselves; only superusers can make or edit superusers; nobody can
   remove their own active, staff or superuser status.
+- **Audit log**: every add, change and delete through the admin or the API,
+  every admin action, password and permission change is recorded with who,
+  when and which fields changed (field names only, never values). Each
+  object has a History page; the admin home shows the recent actions the
+  user may see; superusers read the full log under Log entries.
+- **Search** at `/admin/search/` (and the search box on every page, `/` to
+  focus it): one query across every model the user may view, grouped by
+  model with links to the full results.
 - **Exports**: every API list downloads as CSV or JSON at
   `<list>/export/?format=csv|json`, with the list's filters, search,
   ordering and redaction; every admin change list has an "Export CSV" link.
@@ -63,6 +81,13 @@ and a task scheduler, on MongoDB and Redis.
   than 90 days, no date), sortable columns and pagination,
   add/change/delete forms with validation, bulk delete with a cascade preview,
   users and API tokens, and a task page to queue tasks and read their results.
+  The interface is warm and quiet: serif headings, a clay accent, light and
+  dark themes (follows the system, or pick one with the toggle), and layouts
+  for phones, tablets and desktops (the sidebar becomes a drawer, filters
+  fold above the list, and list rows become labelled cards on phones). Admin
+  pages are served with a strict Content Security Policy (no inline
+  scripts), `X-Frame-Options: DENY`, `nosniff` and a same-origin referrer
+  policy.
 - **REST API** at `/api/core/`: list, create, retrieve, update and delete for
   every model, with filters, search, ordering, pagination, cached lists and
   an OpenAPI schema at `/api/core/schema.json`.
@@ -179,7 +204,7 @@ curl -H "Authorization: Token $TOKEN" http://localhost:8000/api/core/stats/
 ```
 
 Endpoints: `repo-owners/`, `repos/`, `assets/`, `secret-scan-results/`,
-`vulnerabilities/` (each with `export/`), `stats/`, `trigger-task/`,
+`vulnerabilities/`, `ignore-rules/` (each with `export/`), `stats/`, `trigger-task/`,
 `tasks/`, `tasks/<id>/`, `schema.json`.
 
 ## Configuration

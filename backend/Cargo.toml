@@ -10,6 +10,7 @@ publish = false
 default-run = "chitragupta"
 
 [dependencies]
+globset = "0.4"
 # Secret scanning: Kubera as a library (crate `kubera-cli`, lib name `kubera`).
 kubera = { package = "kubera-cli", version = "0.3.0" }
 

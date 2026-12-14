@@ -93,7 +93,12 @@ pub struct Field {
     /// Redacted for clients that are not superusers (secret values).
     pub sensitive: bool,
     pub help_text: &'static str,
+    /// Checks of a cleaned value (Django's `validators`): an error message,
+    /// or nothing.
+    pub validators: Vec<Validator>,
 }
+
+pub type Validator = fn(&Bson) -> Result<(), String>;
 
 impl std::fmt::Debug for Field {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -127,7 +132,13 @@ impl Field {
             hidden: false,
             sensitive: false,
             help_text: "",
+            validators: Vec::new(),
         }
+    }
+
+    pub fn validator(mut self, v: Validator) -> Self {
+        self.validators.push(v);
+        self
     }
 
     pub fn id() -> Self {

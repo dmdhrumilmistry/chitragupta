@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block content %}
+<form method="get" action="/admin/search/" class="search big" role="search">
+  <input type="search" name="q" id="search-page-q" value="{{ q }}" placeholder="Repositories, file paths, CVEs, users…" aria-label="Search everything">
+  <button type="submit" class="primary">Search</button>
+</form>
+{% if q %}
+  <p class="muted">{{ total }} result{{ total|pluralize }} for “{{ q }}”.</p>
+  <div class="grid-cards">
+  {% for g in groups %}
+    <section class="card">
+      <h2>{{ g.name }} <span class="count">{{ g.count }}</span></h2>
+      <ul class="hits">{% for h in g.hits %}<li><a href="{{ h.url }}">{{ h.label }}</a></li>{% endfor %}</ul>
+      {% if g.count > g.hits|length %}<p><a href="{{ g.more_url }}">All {{ g.count }} {{ g.name|lower }} ›</a></p>{% endif %}
+    </section>
+  {% else %}
+    <p class="empty">Nothing matches. Try part of a name, a file path or an id.</p>
+  {% endfor %}
+  </div>
+{% endif %}
+{% endblock %}

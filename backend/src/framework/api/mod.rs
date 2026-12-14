@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::app::App;
+use super::audit;
 use super::auth::{AuthError, Identity};
 use super::export;
 use super::orm::clean::{Mode, clean};
@@ -559,6 +560,17 @@ pub async fn create(
         .await
         .map_err(ApiError::validation)?;
     let d = Objects::new(app.clone(), meta.clone()).create(set).await?;
+    if let Ok(id) = d.get_object_id("_id") {
+        audit::record(
+            &app,
+            &actor(&identity),
+            &meta,
+            Some((id, meta.str_of(&d))),
+            audit::ADD,
+            "Added through the API.",
+        )
+        .await;
+    }
     let v = serialize(&app, &meta, &[d], identity.is_superuser()).await?;
     Ok((StatusCode::CREATED, Json(v.into_iter().next().unwrap())).into_response())
 }
@@ -599,10 +611,20 @@ pub async fn update(
     )
     .await
     .map_err(ApiError::validation)?;
+    let note = audit::changed_fields(&meta, &existing, &set);
     let d = objects
         .update(id, set)
         .await?
         .ok_or_else(ApiError::not_found)?;
+    audit::record(
+        &app,
+        &actor(&identity),
+        &meta,
+        Some((id, meta.str_of(&d))),
+        audit::CHANGE,
+        format!("{note} (API)"),
+    )
+    .await;
     let v = serialize(&app, &meta, &[d], identity.is_superuser()).await?;
     Ok(Json(v.into_iter().next().unwrap()).into_response())
 }
@@ -616,12 +638,23 @@ pub async fn destroy(
     let meta = meta_for(&app, &route)?;
     check_permission(&app, &meta, &identity, &Method::DELETE)?;
     identity.enforce_csrf(&app, &headers)?;
-    let n = Objects::new(app.clone(), meta.clone())
-        .delete(parse_id(&id)?)
-        .await?;
+    let objects = Objects::new(app.clone(), meta.clone());
+    let id = parse_id(&id)?;
+    let before = objects.get(id).await?;
+    let n = objects.delete(id).await?;
     if n == 0 {
         return Err(ApiError::not_found());
     }
+    let repr = before.map(|d| meta.str_of(&d)).unwrap_or_default();
+    audit::record(
+        &app,
+        &actor(&identity),
+        &meta,
+        Some((id, repr)),
+        audit::DELETE,
+        "Deleted through the API.",
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -657,6 +690,13 @@ pub fn model_routes(prefix: &str) -> axum::Router<App> {
         .route(&format!("{prefix}/{{route}}"), collection)
         .route(&format!("{prefix}/{{route}}/{{id}}/"), item.clone())
         .route(&format!("{prefix}/{{route}}/{{id}}"), item)
+}
+
+fn actor(identity: &Identity) -> String {
+    identity
+        .user()
+        .map(|u| u.username.clone())
+        .unwrap_or_else(|| "anonymous".into())
 }
 
 #[cfg(test)]

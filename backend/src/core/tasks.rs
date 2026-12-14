@@ -291,7 +291,8 @@ async fn scan_locked(
     };
 
     let results = app.objects(SECRET_SCAN_RESULT)?;
-    let (mut found, mut created, mut live, mut errors) = (0, 0, 0, 0);
+    let rules = super::ignore::Rules::load(&app).await;
+    let (mut found, mut created, mut live, mut errors, mut ignored) = (0, 0, 0, 0, 0);
     let mut new: Vec<&kubera::finding::Finding> = Vec::new();
     for f in &outcome.findings {
         if only_verified && !scanner::is_live(f) {
@@ -306,9 +307,22 @@ async fn scan_locked(
         }
         .await;
         match saved {
-            Ok((_, true)) => {
+            Ok((d, true)) => {
                 created += 1;
-                new.push(f);
+                // Known noise is closed as it is found, and not announced.
+                match rules.matching_doc(&d) {
+                    Some(rule) => {
+                        let id = d.get_object_id("_id")?;
+                        match super::ignore::close(&app, rule, &[id]).await {
+                            Ok(_) => ignored += 1,
+                            Err(e) => {
+                                tracing::error!(error = %e, rule = %rule.name, "applying an ignore rule failed");
+                                new.push(f);
+                            }
+                        }
+                    }
+                    None => new.push(f),
+                }
             }
             Ok(_) => {}
             Err(e) => {
@@ -367,6 +381,7 @@ async fn scan_locked(
         "findings": found,
         "created": created,
         "verified": live,
+        "ignored": ignored,
         "errors": errors,
         "alerts_sent": alerted,
     }))
