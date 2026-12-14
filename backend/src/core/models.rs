@@ -294,16 +294,14 @@ pub fn register(b: &mut AppBuilder) {
             .admin(AdminOptions {
                 list_display: vec![
                     "file_path",
-                    "file_line",
-                    "committer_email",
-                    "commit_datetime",
-                    "is_verified",
-                    "repo",
                     "secret_type",
+                    "repo",
+                    "is_verified",
                     "severity",
-                    "created_at",
-                    "repo__owner__name",
                     "is_false_positive",
+                    "is_rotated",
+                    "created_at",
+                    "link",
                 ],
                 search_fields: vec!["file_path", "committer_email", "secret_type", "fingerprint", "repo__name", "repo__owner__name"],
                 list_filter: vec![
@@ -320,6 +318,7 @@ pub fn register(b: &mut AppBuilder) {
                 ],
                 list_per_page: 100,
                 actions: super::triage::secret_actions(),
+                links: Some(secret_links),
                 ..Default::default()
             })
             .api(ApiOptions {
@@ -533,6 +532,15 @@ impl Model for Asset {
     fn id(&self) -> ObjectId {
         self.id
     }
+}
+
+/// The secret's line on GitHub, at the commit it was found in.
+fn secret_links(d: &Document) -> Vec<(String, String)> {
+    d.get_str("link")
+        .ok()
+        .filter(|l| l.starts_with("https://"))
+        .map(|l| vec![("View on GitHub".to_string(), l.to_string())])
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

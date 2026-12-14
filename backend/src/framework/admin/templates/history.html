@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block tools %}<a href="{{ object_url }}">Back to the object</a>{% endblock %}
+{% block content %}
+<div class="table-scroll">
+<table class="list stack">
+  <thead><tr><th>When</th><th>Who</th><th>Action</th><th>Details</th></tr></thead>
+  <tbody>
+  {% for e in entries %}
+    <tr><td data-l="When" class="date">{{ e.time }}</td><td data-l="Who">{{ e.username }}</td><td data-l="Action"><span class="pill">{{ e.action }}</span></td><td data-l="Details">{{ e.message }}</td></tr>
+  {% else %}
+    <tr><td colspan="4" class="empty">No changes have been recorded for this object yet.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endblock %}

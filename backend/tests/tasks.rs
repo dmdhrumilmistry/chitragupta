@@ -931,3 +931,109 @@ async fn repo_stats_count_open_findings() {
     assert_eq!(r.get_i64("live_secrets").unwrap(), 0);
     t.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ignore_rules_close_new_findings_without_alerting() {
+    let hooks = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/slack"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&hooks)
+        .await;
+    let hooks_uri = hooks.uri();
+    let t = TestApp::with(
+        "ignorescan",
+        |s| {
+            s.alerts.slack_webhook_url = Some(format!("{hooks_uri}/slack"));
+            s.alerts.secrets = chitragupta::settings::SecretAlerts::All;
+        },
+        |_| {},
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path();
+    git(repo_dir, &["init", "-q", "-b", "main"]);
+    let token = sample_github_token();
+    std::fs::create_dir_all(repo_dir.join("fixtures/keys")).unwrap();
+    // Two different tokens: Kubera reports a value once.
+    let other = token.replace("9nVq", "4kWz");
+    for (f, tok) in [("deploy.sh", &token), ("fixtures/keys/creds.sh", &other)] {
+        std::fs::write(
+            repo_dir.join(f),
+            format!("#!/bin/sh\nexport GITHUB_TOKEN={tok}\n"),
+        )
+        .unwrap();
+    }
+    git(repo_dir, &["add", "."]);
+    git(repo_dir, &["commit", "-q", "-m", "scripts"]);
+
+    let owner = t
+        .app
+        .objects(REPO_OWNER)
+        .unwrap()
+        .create(doc! {"name": "acme", "platform": "local", "is_organization": true})
+        .await
+        .unwrap();
+    let repo = t
+        .app
+        .objects(REPO)
+        .unwrap()
+        .create(
+            doc! {"https_url": repo_dir.to_str().unwrap(), "ssh_url": "x",
+            "owner_id": owner.get_object_id("_id").unwrap(),
+            "name": "api", "default_branch": "main"},
+        )
+        .await
+        .unwrap();
+    let repo_id = repo.get_object_id("_id").unwrap();
+    let rules = t
+        .app
+        .objects(chitragupta::core::ignore::IGNORE_RULE)
+        .unwrap();
+    // `*` stays within one directory, so this rule matches nothing here.
+    rules
+        .create(doc! {"name": "shallow", "path_pattern": "fixtures/*.sh"})
+        .await
+        .unwrap();
+    let rule = rules
+        .create(doc! {"name": "fixtures", "path_pattern": "fixtures/**", "repo_id": repo_id})
+        .await
+        .unwrap();
+    // An inactive rule never matches.
+    rules
+        .create(doc! {"name": "off", "path_pattern": "**", "is_active": false})
+        .await
+        .unwrap();
+
+    let out = run(&t, "scan_repo", json!({"repo_pk": repo_id.to_hex()})).await;
+    assert_eq!(out["created"], 2, "{out}");
+    assert_eq!(out["ignored"], 1, "{out}");
+    assert_eq!(
+        out["alerts_sent"], 1,
+        "the ignored finding is not announced: {out}"
+    );
+    let results = t.app.objects(SECRET_SCAN_RESULT).unwrap();
+    let ignored = results
+        .find_one(doc! {"file_path": "fixtures/keys/creds.sh"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ignored.get_bool("is_false_positive").unwrap());
+    assert_eq!(
+        ignored.get_str("triaged_by").unwrap(),
+        "ignore rule: fixtures"
+    );
+    let open = results
+        .find_one(doc! {"file_path": "deploy.sh"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!open.get_bool("is_false_positive").unwrap_or(false));
+    let rule = rules
+        .find_one(doc! {"_id": rule.get_object_id("_id").unwrap()})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rule.get_i64("matched").unwrap(), 1);
+    t.finish().await;
+}

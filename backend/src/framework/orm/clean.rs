@@ -49,6 +49,11 @@ pub async fn clean(
         match input {
             Some(i) => match coerce(f, *i) {
                 Ok(v) => {
+                    for check in &f.validators {
+                        if let Err(e) = check(&v) {
+                            push(&mut errors, f.name, e);
+                        }
+                    }
                     out.insert(f.column, v);
                 }
                 Err(e) => push(&mut errors, f.name, e),

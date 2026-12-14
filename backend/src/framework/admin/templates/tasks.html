@@ -3,23 +3,23 @@
 <div class="dashboard">
 <div class="apps">
 <p>{{ pending }} message{{ pending|pluralize }} waiting in the {% if memory %}in-process {% endif %}queue. Records are kept {{ ttl }}.</p>
-<table id="result_list">
+<div class="table-scroll"><table id="result_list" class="stack">
   <thead><tr><th>Task</th><th>State</th><th>Arguments</th><th>Queued</th><th>Runtime</th><th>Worker</th></tr></thead>
   <tbody>
   {% for t in records %}
     <tr>
-      <th><a href="/admin/tasks/{{ t.id }}/">{{ t.task }}</a></th>
-      <td><span class="state {{ t.state|lower }}">{{ t.state }}</span></td>
-      <td class="mono small">{{ t.kwargs|tojson }}</td>
-      <td>{{ t.enqueued_at }}</td>
-      <td>{% if t.runtime is not none %}{{ t.runtime }}s{% else %}-{% endif %}</td>
-      <td>{{ t.worker or '-' }}</td>
+      <th scope="row" data-l="Task"><a href="/admin/tasks/{{ t.id }}/">{{ t.task }}</a></th>
+      <td data-l="State"><span class="state {{ t.state|lower }}">{{ t.state }}</span></td>
+      <td data-l="Arguments" class="mono small">{{ t.kwargs|tojson }}</td>
+      <td data-l="Queued" class="date">{{ t.enqueued_at }}</td>
+      <td data-l="Runtime">{% if t.runtime is not none %}{{ t.runtime }}s{% else %}-{% endif %}</td>
+      <td data-l="Worker">{{ t.worker or '-' }}</td>
     </tr>
   {% else %}
-    <tr><td colspan="6">No tasks recorded.</td></tr>
+    <tr><td colspan="6" class="empty">No tasks recorded.</td></tr>
   {% endfor %}
   </tbody>
-</table>
+</table></div>
 <p class="paginator">{% if prev_url %}<a href="{{ prev_url }}">&lsaquo; Newer</a>{% endif %} {% if next_url %}<a href="{{ next_url }}">Older &rsaquo;</a>{% endif %} {{ total }} task{{ total|pluralize }}</p>
 </div>
 <aside class="side">

@@ -99,6 +99,7 @@ async fn page(
     for list in [
         "/secrets/top_repositories",
         "/secrets/top_detectors",
+        "/secrets/age",
         "/vulnerabilities/open_by_severity",
         "/vulnerabilities/top_repositories",
         "/trend/secrets",
@@ -320,6 +321,14 @@ pub async fn stats(app: &App, days: u64) -> Result<Value> {
         .collect();
     let mut top_detectors = breakdown(&secrets, open.clone(), "secret_type").await?;
     top_detectors.truncate(TOP as usize);
+    let age = secret_age(&secrets, &open).await?;
+    let mean_days_to_rotate = mean_days(
+        &secrets,
+        doc! {"rotated_at": {"$gte": since}, "created_at": {"$type": "date"}},
+        "$rotated_at",
+    )
+    .await?;
+    let oldest_live = oldest_live(app, live.clone()).await?;
 
     let open_vulns = doc! {"state": "open"};
     let order = ["critical", "high", "medium", "low", "info", "unknown"];
@@ -408,6 +417,9 @@ pub async fn stats(app: &App, days: u64) -> Result<Value> {
             "new_in_period": count(&secrets, doc! {"created_at": {"$gte": since}}).await?,
             "rotated_in_period": count(&secrets, doc! {"rotated_at": {"$gte": since}}).await?,
             "open_by_source": breakdown(&secrets, open.clone(), "source").await?,
+            "age": age,
+            "mean_days_to_rotate": mean_days_to_rotate,
+            "oldest_live": oldest_live,
             "top_repositories": top_secret_repos,
             "top_detectors": top_detectors,
         },
@@ -426,4 +438,93 @@ pub async fn stats(app: &App, days: u64) -> Result<Value> {
             "vulnerabilities": trend(&vulns, days).await?,
         },
     }))
+}
+
+/// Midnight UTC `days` days ago: the admin's date filters use the same
+/// boundaries, so a bucket's link shows exactly what it counts.
+fn days_ago(days: i64) -> mongodb::bson::DateTime {
+    let today = chrono::Utc::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc();
+    mongodb::bson::DateTime::from_chrono(today - chrono::Duration::days(days))
+}
+
+/// How long open secrets have been open.
+async fn secret_age(c: &Collection<Document>, open: &Document) -> Result<Vec<Value>> {
+    let (d7, d30, d90) = (days_ago(7), days_ago(30), days_ago(90));
+    let mut out = Vec::new();
+    for (label, range, filter) in [
+        ("Under a week", Some("7d"), doc! {"$gte": d7}),
+        ("1 to 4 weeks", None, doc! {"$lt": d7, "$gte": d30}),
+        ("1 to 3 months", None, doc! {"$lt": d30, "$gte": d90}),
+        ("Over 3 months", Some("older90"), doc! {"$lt": d90}),
+    ] {
+        let mut f = open.clone();
+        f.insert("created_at", filter);
+        out.push(json!({"name": label, "count": count(c, f).await?, "range": range}));
+    }
+    Ok(out)
+}
+
+/// Mean days from `created_at` to `end` over the matching documents, to one
+/// decimal; None when there are none.
+async fn mean_days(c: &Collection<Document>, filter: Document, end: &str) -> Result<Option<f64>> {
+    let rows = aggregate(
+        c,
+        vec![
+            doc! {"$match": filter},
+            doc! {"$group": {"_id": null, "ms": {"$avg": {"$subtract": [end, "$created_at"]}}}},
+        ],
+    )
+    .await?;
+    Ok(rows
+        .first()
+        .and_then(|d| match d.get("ms") {
+            Some(Bson::Double(v)) => Some(*v),
+            Some(Bson::Int64(v)) => Some(*v as f64),
+            Some(Bson::Int32(v)) => Some(*v as f64),
+            _ => None,
+        })
+        .map(|ms| (ms.max(0.0) / 86_400_000.0 * 10.0).round() / 10.0))
+}
+
+/// The live secrets that have been open longest.
+async fn oldest_live(app: &App, live: Document) -> Result<Vec<Value>> {
+    let docs = app
+        .objects(SECRET_SCAN_RESULT)?
+        .find(
+            live,
+            crate::framework::orm::FindOptions {
+                sort: Some(doc! {"created_at": 1, "_id": 1}),
+                skip: None,
+                limit: Some(5),
+            },
+        )
+        .await?;
+    let names = repo_names(
+        app,
+        docs.iter()
+            .filter_map(|d| d.get("repo_id").cloned())
+            .collect(),
+    )
+    .await?;
+    let now = chrono::Utc::now();
+    Ok(docs
+        .iter()
+        .map(|d| {
+            let age = d
+                .get_datetime("created_at")
+                .ok()
+                .map(|t| (now - t.to_chrono()).num_days());
+            json!({
+                "id": d.get_object_id("_id").map(|i| i.to_hex()).unwrap_or_default(),
+                "file_path": d.get_str("file_path").unwrap_or_default(),
+                "secret_type": d.get_str("secret_type").unwrap_or_default(),
+                "repository": d.get_object_id("repo_id").ok().and_then(|r| names.get(&r).cloned()),
+                "age_days": age,
+            })
+        })
+        .collect())
 }

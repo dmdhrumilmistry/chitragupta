@@ -78,6 +78,7 @@ impl AppBuilder {
             local_services: false,
         };
         super::auth::install(&mut b);
+        super::audit::install(&mut b);
         b
     }
 

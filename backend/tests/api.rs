@@ -968,6 +968,17 @@ async fn user_management_and_escalation_guards() {
     let d = user_doc(&t, carol.id).await;
     assert_eq!(perms(&d), vec!["core.view_repo"]);
     assert!(d.get_bool("is_staff").unwrap());
+    let logged = log_entries(
+        &t,
+        doc! {"object_id": carol.id.to_hex(), "action": "permissions"},
+    )
+    .await;
+    assert_eq!(logged.len(), 1);
+    let msg = logged[0].get_str("message").unwrap();
+    assert!(
+        msg.contains("core.view_repo") && msg.contains("is_staff"),
+        "{msg}"
+    );
 
     // Granting more than one holds does not.
     let form = format!(
@@ -1289,5 +1300,377 @@ async fn api_updates_keep_masked_secrets() {
         "the mask is not saved"
     );
     assert!(d.get_bool("is_false_positive").unwrap());
+    t.finish().await;
+}
+
+async fn log_entries(t: &TestApp, filter: mongodb::bson::Document) -> Vec<mongodb::bson::Document> {
+    use futures::TryStreamExt;
+    t.app
+        .objects(chitragupta::framework::audit::LOG_ENTRY)
+        .unwrap()
+        .collection()
+        .find(filter)
+        .sort(doc! {"action_time": 1, "_id": 1})
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn audit_log_history_search_and_layout() {
+    let t = TestApp::new("audit").await;
+    let root = t.user("root", password(), true).await;
+    let session = chitragupta::framework::auth::session::create(&t.app, root.id)
+        .await
+        .unwrap();
+    let csrf = "a".repeat(32);
+    let cookie = format!("sessionid={}; csrftoken={csrf}", session.key);
+    let page = |url: &str, cookie: &str| {
+        Request::get(url)
+            .header(header::HOST, "localhost")
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    // Adding and changing through the admin is logged with field names only.
+    let (s, _, _) = t
+        .request(admin_post(
+            "/admin/core/asset/add/",
+            &cookie,
+            format!("csrfmiddlewaretoken={csrf}&name=edgebox&domain=example.com&status=active"),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let asset = t
+        .app
+        .objects(ASSET)
+        .unwrap()
+        .find_one(doc! {"name": "edgebox"})
+        .await
+        .unwrap()
+        .unwrap();
+    let asset_id = asset.get_object_id("_id").unwrap();
+    let (s, _, _) = t
+        .request(admin_post(
+            &format!("/admin/core/asset/{}/change/", asset_id.to_hex()),
+            &cookie,
+            format!(
+                "csrfmiddlewaretoken={csrf}&name=edgebox&domain=secret-host.example&status=active"
+            ),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let entries = log_entries(&t, doc! {"model": ASSET, "object_id": asset_id.to_hex()}).await;
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert_eq!(entries[0].get_str("action").unwrap(), "add");
+    assert_eq!(entries[0].get_str("username").unwrap(), "root");
+    assert_eq!(entries[0].get_object_id("user_id").unwrap(), root.id);
+    assert_eq!(entries[1].get_str("action").unwrap(), "change");
+    let msg = entries[1].get_str("message").unwrap();
+    assert!(msg.contains("domain"), "{msg}");
+    assert!(
+        !msg.contains("secret-host"),
+        "values stay out of the log: {msg}"
+    );
+
+    let (s, _, body) = t
+        .request(page(
+            &format!("/admin/core/asset/{}/history/", asset_id.to_hex()),
+            &cookie,
+        ))
+        .await;
+    let html = unescape(&body);
+    assert_eq!(s, StatusCode::OK, "{html}");
+    assert!(html.contains("Added.") && html.contains(msg), "{html}");
+    let (_, _, body) = t
+        .request(page(
+            &format!("/admin/core/asset/{}/change/", asset_id.to_hex()),
+            &cookie,
+        ))
+        .await;
+    assert!(
+        unescape(&body).contains("/history/"),
+        "the form links to its history"
+    );
+
+    // Writes through the API are logged too.
+    let auth = basic("root", password());
+    let (s, v) = t
+        .json(send_json(
+            "POST",
+            "/api/core/assets/",
+            Some(&auth),
+            &json!({"name": "apibox", "domain": "api.example.com"}),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let api_id = v["id"].as_str().or(v["_id"].as_str()).unwrap().to_string();
+    let (s, _) = t
+        .json(send_json(
+            "DELETE",
+            &format!("/api/core/assets/{api_id}/"),
+            Some(&auth),
+            &json!({}),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let entries = log_entries(&t, doc! {"object_id": &api_id}).await;
+    let actions: Vec<_> = entries
+        .iter()
+        .map(|e| e.get_str("action").unwrap().to_string())
+        .collect();
+    assert_eq!(actions, ["add", "delete"]);
+    assert_eq!(entries[1].get_str("object_repr").unwrap(), "Asset(apibox)");
+
+    // Deleting through the admin, and the home page's recent actions.
+    let (s, _, _) = t
+        .request(admin_post(
+            &format!("/admin/core/asset/{}/delete/", asset_id.to_hex()),
+            &cookie,
+            format!("csrfmiddlewaretoken={csrf}&post=yes"),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert_eq!(
+        log_entries(
+            &t,
+            doc! {"object_id": asset_id.to_hex(), "action": "delete"}
+        )
+        .await
+        .len(),
+        1
+    );
+    let (s, headers, body) = t.request(page("/admin/", &cookie)).await;
+    let html = unescape(&body);
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        html.contains("Recent actions") && html.contains("Asset(edgebox)"),
+        "{html}"
+    );
+
+    // Every admin page carries a strict policy.
+    let csp = headers
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("script-src 'self'") && csp.contains("frame-ancestors 'none'"));
+    assert!(!csp.contains("script-src 'self' 'unsafe-inline'"));
+    assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
+    assert!(
+        !html.contains("onclick="),
+        "no inline handlers under the policy"
+    );
+    let (_, headers, _) = t.request(get("/admin/login/", None)).await;
+    assert!(headers.contains_key("content-security-policy"));
+    let (s, headers, body) = t.request(get("/admin/static/admin.js", None)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("javascript")
+    );
+    assert!(String::from_utf8_lossy(&body).contains("cg-theme"));
+
+    // The sidebar marks the page being shown.
+    let (_, _, body) = t.request(page("/admin/core/repo/", &cookie)).await;
+    let html = unescape(&body);
+    assert!(
+        html.contains(r#"href="/admin/core/repo/" class="active" aria-current="page""#),
+        "{html}"
+    );
+
+    // Ignore rules: a bad glob is refused; the action closes open matches.
+    let (s, _, body) = t
+        .request(admin_post(
+            "/admin/core/ignorerule/add/",
+            &cookie,
+            format!("csrfmiddlewaretoken={csrf}&name=bad&path_pattern=a%5B&is_active=on"),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(unescape(&body).contains("Not a valid glob pattern"));
+    let (s, _, _) = t
+        .request(admin_post(
+            "/admin/core/ignorerule/add/",
+            &cookie,
+            format!("csrfmiddlewaretoken={csrf}&name=vendor&path_pattern=vendor%2F**&is_active=on"),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let owner = t
+        .app
+        .objects(REPO_OWNER)
+        .unwrap()
+        .create(doc! {"name": "acme", "platform": "github"})
+        .await
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+    let repo = t
+        .app
+        .objects(REPO)
+        .unwrap()
+        .create(doc! {"name": "edge-api", "owner_id": owner,
+        "https_url": "https://github.com/acme/edge-api.git", "ssh_url": "git@github.com:acme/edge-api.git"})
+        .await
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let days = |n: i64| mongodb::bson::DateTime::from_millis(now - n * 86_400_000);
+    let secrets = t.app.objects(SECRET_SCAN_RESULT).unwrap();
+    let mut ids = vec![];
+    for (path, live, age) in [
+        ("vendor/lib/.env", true, 2),
+        ("src/app.env", true, 40),
+        ("src/old.env", false, 10),
+    ] {
+        let id = secrets
+            .create(
+                doc! {"repo_id": repo, "file_path": path, "secret_type": "aws-access-key",
+                "secret_value": "y", "is_verified": live,
+                "link": format!("https://github.com/acme/edge-api/blob/abc/{path}#L1")},
+            )
+            .await
+            .unwrap()
+            .get_object_id("_id")
+            .unwrap();
+        secrets
+            .collection()
+            .update_one(doc! {"_id": id}, doc! {"$set": {"created_at": days(age)}})
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    // Rotated after six days.
+    secrets
+        .collection()
+        .update_one(
+            doc! {"_id": ids[2]},
+            doc! {"$set": {"is_rotated": true, "rotated_at": days(4)}},
+        )
+        .await
+        .unwrap();
+    let rule = t
+        .app
+        .objects(chitragupta::core::ignore::IGNORE_RULE)
+        .unwrap()
+        .find_one(doc! {"name": "vendor"})
+        .await
+        .unwrap()
+        .unwrap();
+    let rule_id = rule.get_object_id("_id").unwrap();
+    let (s, _, _) = t
+        .request(admin_post(
+            "/admin/core/ignorerule/",
+            &cookie,
+            format!(
+                "csrfmiddlewaretoken={csrf}&action=apply_to_open&_selected_action={}",
+                rule_id.to_hex()
+            ),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let closed = secrets
+        .find_one(doc! {"_id": ids[0]})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(closed.get_bool("is_false_positive").unwrap());
+    assert_eq!(closed.get_str("triaged_by").unwrap(), "ignore rule: vendor");
+    let kept = secrets
+        .find_one(doc! {"_id": ids[1]})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!kept.get_bool("is_false_positive").unwrap_or(false));
+    assert_eq!(
+        log_entries(
+            &t,
+            doc! {"object_id": rule_id.to_hex(), "action": "apply_to_open"}
+        )
+        .await
+        .len(),
+        1
+    );
+
+    // A finding links to its line on GitHub.
+    let (_, _, body) = t
+        .request(page(
+            &format!("/admin/core/secretscanresult/{}/change/", ids[1].to_hex()),
+            &cookie,
+        ))
+        .await;
+    let html = unescape(&body);
+    assert!(
+        html.contains("View on GitHub")
+            && html.contains("https://github.com/acme/edge-api/blob/abc/src/app.env#L1"),
+        "{html}"
+    );
+
+    // Remediation numbers on the dashboard.
+    let (s, v) = t.json(get("/api/core/stats/?days=30", Some(&auth))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["secrets"]["mean_days_to_rotate"], 6.0, "{v}");
+    let oldest = v["secrets"]["oldest_live"].as_array().unwrap();
+    assert_eq!(oldest.len(), 1, "the closed one is not live: {v}");
+    assert_eq!(oldest[0]["file_path"], "src/app.env");
+    assert!(oldest[0]["age_days"].as_i64().unwrap() >= 39);
+    let age: Vec<i64> = v["secrets"]["age"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["count"].as_i64().unwrap())
+        .collect();
+    assert_eq!(age, [0, 0, 1, 0], "{v}");
+    let (s, _, body) = t.request(page("/admin/dashboard/", &cookie)).await;
+    assert_eq!(s, StatusCode::OK);
+    let html = unescape(&body);
+    assert!(
+        html.contains("Remediation") && html.contains("src/app.env"),
+        "{html}"
+    );
+
+    // Search finds only what the user may see.
+    let (s, _, body) = t.request(page("/admin/search/?q=edge", &cookie)).await;
+    let html = unescape(&body);
+    assert_eq!(s, StatusCode::OK);
+    assert!(html.contains("edge-api"), "{html}");
+    t.app
+        .objects(ASSET)
+        .unwrap()
+        .create(doc! {"name": "edge-cdn", "domain": "cdn.example.com"})
+        .await
+        .unwrap();
+    let (viewer, _) = staff_cookie(&t, "viewer", &["core.view_repo"]).await;
+    let (s, _, body) = t.request(page("/admin/search/?q=edge", &viewer)).await;
+    let html = unescape(&body);
+    assert_eq!(s, StatusCode::OK);
+    assert!(html.contains("edge-api"), "{html}");
+    assert!(
+        !html.contains("edge-cdn"),
+        "no view permission on assets: {html}"
+    );
+    let (_, _, body) = t.request(page("/admin/", &viewer)).await;
+    let html = unescape(&body);
+    assert!(
+        !html.contains("Asset(edgebox)"),
+        "recent actions follow permissions: {html}"
+    );
+    let (s, _, _) = t
+        .request(page(
+            &format!("/admin/core/secretscanresult/{}/history/", ids[0].to_hex()),
+            &viewer,
+        ))
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
     t.finish().await;
 }

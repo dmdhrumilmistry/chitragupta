@@ -371,6 +371,8 @@ async fn fetch_secret_scanning_alerts(app: App, kw: Kwargs) -> Result<Value> {
         Err(e) => return unavailable(&e).ok_or(e),
     };
     let results = app.objects(SECRET_SCAN_RESULT)?;
+    let rules = super::ignore::Rules::load(&app).await;
+    let mut ignored = 0;
     let (mut created, mut existing, mut errors) = (0, 0, 0);
     let mut new = Vec::new();
     for alert in &alerts {
@@ -397,8 +399,17 @@ async fn fetch_secret_scanning_alerts(app: App, kw: Kwargs) -> Result<Value> {
             if !known && !cols.contains_key("file_path") {
                 cols.insert("file_path", "");
             }
-            let is_new = results.update_or_create(lookup, cols.clone()).await?.1;
-            if is_new && alert["state"] == "open" {
+            let (saved, is_new) = results.update_or_create(lookup, cols.clone()).await?;
+            let rule = if is_new {
+                rules.matching_doc(&saved)
+            } else {
+                None
+            };
+            if let Some(rule) = rule {
+                super::ignore::close(&app, rule, &[saved.get_object_id("_id")?]).await?;
+                ignored += 1;
+            }
+            if is_new && rule.is_none() && alert["state"] == "open" {
                 new.push(Alert {
                     kind: Kind::Secret,
                     severity: "high".into(),
@@ -439,6 +450,7 @@ async fn fetch_secret_scanning_alerts(app: App, kw: Kwargs) -> Result<Value> {
         "ok": true,
         "created": created,
         "existing": existing,
+        "ignored": ignored,
         "errors": errors,
         "alerts_sent": alerted,
     }))

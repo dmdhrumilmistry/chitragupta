@@ -20,6 +20,7 @@ use mongodb::bson::{Bson, Document, doc, oid::ObjectId};
 use serde_json::{Value, json};
 
 use super::app::App;
+use super::audit;
 use super::auth::{self, Identity, User, hashers, session};
 use super::export;
 use super::orm::meta::{ActionRequest, FieldKind, ModelMeta};
@@ -66,6 +67,8 @@ pub fn templates_with(
             include_str!("templates/user_permissions.html"),
         ),
         ("tasks.html", include_str!("templates/tasks.html")),
+        ("history.html", include_str!("templates/history.html")),
+        ("search.html", include_str!("templates/search.html")),
         (
             "task_detail.html",
             include_str!("templates/task_detail.html"),
@@ -101,6 +104,7 @@ pub fn routes() -> Router<App> {
             get(own_password_form).post(own_password_change),
         )
         .route("/admin/static/admin.css", get(stylesheet))
+        .route("/admin/static/admin.js", get(script))
         .route("/admin/tasks/", get(tasks_page).post(run_task))
         .route("/admin/tasks/{id}/", get(task_detail))
         .route(
@@ -125,6 +129,133 @@ pub fn routes() -> Router<App> {
             "/admin/{app}/{model}/{id}/password/",
             get(user_password_form).post(user_password_change),
         )
+        .route("/admin/{app}/{model}/{id}/history/", get(history))
+        .route("/admin/search/", get(search))
+}
+
+/// An object's audit trail (Django's "History" page).
+async fn history(
+    State(app): State<App>,
+    Path((a, m, id)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> AdminResult {
+    let meta = model_or_404(&app, &a, &m)?;
+    let ctx = Ctx::staff(&app, &headers, &list_url(&meta)).await?;
+    if !ctx.can_view(&meta) {
+        return Err(forbidden());
+    }
+    let d = load_object(&app, &meta, &id).await?;
+    let name = meta.str_of(&d);
+    let entries = audit::recent(&app, std::slice::from_ref(&meta.label), Some(&id), 200).await;
+    let entries: Vec<Value> = entries.iter().map(entry_json).collect();
+    let oid = d.get_object_id("_id").unwrap();
+    Ok(ctx
+        .render(
+            "history.html",
+            json!({
+                "title": format!("History: {name}"),
+                "heading": format!("History: {name}"),
+                "entries": entries,
+                "object_url": change_url(&meta, &oid),
+                "breadcrumbs": [
+                    {"label": app_name(meta.app_label), "url": null},
+                    {"label": capitalize(&meta.verbose_name_plural), "url": list_url(&meta)},
+                    {"label": name, "url": change_url(&meta, &oid)},
+                    {"label": "History", "url": null},
+                ],
+            }),
+        )
+        .await)
+}
+
+#[derive(serde::Deserialize)]
+struct SearchQuery {
+    q: Option<String>,
+}
+
+/// Search every model the user can view, with each model's search fields
+/// (the change list's search box, across the site).
+async fn search(
+    State(app): State<App>,
+    Query(query): Query<SearchQuery>,
+    headers: HeaderMap,
+) -> AdminResult {
+    let ctx = Ctx::staff(&app, &headers, "/admin/search/").await?;
+    let q = query
+        .q
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(200)
+        .collect::<String>();
+    let mut groups = Vec::new();
+    let mut total = 0u64;
+    if !q.is_empty() {
+        for meta in app.registry.all().filter(|m| !m.admin.hidden) {
+            if meta.admin.search_fields.is_empty() || !ctx.can_view(meta) {
+                continue;
+            }
+            let params = vec![("q".to_string(), q.clone())];
+            let Ok(filter) = changelist_filter(&app, meta, &params).await else {
+                continue;
+            };
+            let objects = Objects::new(app.clone(), meta.clone());
+            let count = objects.count(filter.clone()).await.unwrap_or(0);
+            if count == 0 {
+                continue;
+            }
+            total += count;
+            let hits = objects
+                .find(
+                    filter,
+                    FindOptions {
+                        limit: Some(5),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_or_default();
+            let q_enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+            groups.push(json!({
+                "name": capitalize(&meta.verbose_name_plural),
+                "count": count,
+                "more_url": format!("{}?q={q_enc}", list_url(meta)),
+                "hits": hits.iter().filter_map(|d| {
+                    let id = d.get_object_id("_id").ok()?;
+                    Some(json!({"label": meta.str_of(d), "url": change_url(meta, &id)}))
+                }).collect::<Vec<_>>(),
+            }));
+        }
+    }
+    Ok(ctx
+        .render(
+            "search.html",
+            json!({"title": "Search", "heading": "Search", "q": q, "groups": groups, "total": total,
+                   "breadcrumbs": [{"label": "Search", "url": null}]}),
+        )
+        .await)
+}
+
+/// An audit entry for templates, with a link to its object when the
+/// object still exists in a model the admin shows.
+fn entry_json(e: &Document) -> Value {
+    let model = e.get_str("model").unwrap_or_default();
+    let object_id = e.get_str("object_id").ok();
+    let (app_label, model_name) = model.split_once('.').unwrap_or(("", ""));
+    let url = object_id.map(|id| format!("/admin/{app_label}/{model_name}/{id}/change/"));
+    let time = e
+        .get_datetime("action_time")
+        .ok()
+        .map(|t| t.to_chrono().format("%Y-%m-%d %H:%M UTC").to_string());
+    json!({
+        "time": time,
+        "username": e.get_str("username").unwrap_or_default(),
+        "action": e.get_str("action").unwrap_or_default(),
+        "model": model,
+        "object": e.get_str("object_repr").unwrap_or_default(),
+        "message": e.get_str("message").unwrap_or_default(),
+        "url": url,
+    })
 }
 
 async fn stylesheet() -> Response {
@@ -138,6 +269,17 @@ async fn stylesheet() -> Response {
         .into_response()
 }
 
+async fn script() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        include_str!("static/admin.js"),
+    )
+        .into_response()
+}
+
 /// Per-request admin context: who is logged in and the CSRF token.
 pub struct Ctx {
     pub app: App,
@@ -145,6 +287,8 @@ pub struct Ctx {
     pub user: User,
     csrf: String,
     new_csrf: bool,
+    /// The page, for the navigation's current item.
+    path: String,
 }
 
 /// Rejections are redirects to the login page or error pages.
@@ -192,6 +336,7 @@ impl Ctx {
                     user,
                     csrf,
                     new_csrf,
+                    path: path.split('?').next().unwrap_or("/admin/").to_string(),
                 })
             }
             _ => Err(login_redirect(path)),
@@ -223,8 +368,11 @@ impl Ctx {
         o.insert("messages".into(), serde_json::to_value(messages).unwrap());
         o.insert(
             "user".into(),
-            json!({"username": self.user.username, "is_staff": self.user.is_staff}),
+            json!({"username": self.user.username, "is_staff": self.user.is_staff,
+                   "is_superuser": self.user.is_superuser,
+                   "initial": self.user.username.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()}),
         );
+        o.insert("nav".into(), self.nav());
         o.insert("csrf_token".into(), json!(self.csrf));
         o.insert(
             "admin_links".into(),
@@ -244,6 +392,70 @@ impl Ctx {
             );
         }
         res
+    }
+
+    /// The sidebar: pages and the models this user can see, grouped, with
+    /// the current one marked.
+    fn nav(&self) -> Value {
+        let mut groups: Vec<(String, Vec<(String, String)>)> = Vec::new();
+        let mut top = vec![("Home".to_string(), "/admin/".to_string())];
+        for (label, url) in &self.app.admin_links {
+            top.push((label.to_string(), url.to_string()));
+        }
+        top.push(("Search".into(), "/admin/search/".into()));
+        groups.push((String::new(), top));
+        let mut apps: BTreeMap<(u8, &str), Vec<(String, String)>> = BTreeMap::new();
+        for m in self.app.registry.all().filter(|m| !m.admin.hidden) {
+            if !self.can_view(m) {
+                continue;
+            }
+            // The app's own models first, then accounts and access.
+            let rank = match m.app_label {
+                "auth" => 1,
+                "framework" => 2,
+                _ => 0,
+            };
+            apps.entry((rank, m.app_label))
+                .or_default()
+                .push((capitalize(&m.verbose_name_plural), list_url(m)));
+        }
+        for ((_, label), items) in apps {
+            groups.push((app_name(label), items));
+        }
+        if self.user.is_staff {
+            groups.push((
+                "System".into(),
+                vec![
+                    ("Tasks".into(), "/admin/tasks/".into()),
+                    ("REST API".into(), "/api/core/".into()),
+                ],
+            ));
+        }
+        // The longest matching link is the current page.
+        let current = groups
+            .iter()
+            .flat_map(|(_, items)| items.iter().map(|(_, u)| u))
+            .filter(|u| {
+                if u.as_str() == "/admin/" {
+                    self.path == "/admin/"
+                } else {
+                    self.path.starts_with(u.as_str())
+                }
+            })
+            .max_by_key(|u| u.len())
+            .cloned();
+        json!(
+            groups
+                .into_iter()
+                .map(|(name, items)| json!({
+                    "name": name,
+                    "items": items.into_iter().map(|(label, url)| {
+                        let active = current.as_deref() == Some(url.as_str());
+                        json!({"label": label, "url": url, "active": active})
+                    }).collect::<Vec<_>>(),
+                }))
+                .collect::<Vec<_>>()
+        )
     }
 
     fn can(&self, meta: &ModelMeta, action: &str) -> bool {
@@ -266,7 +478,29 @@ fn render(app: &App, template: &str, mut ctx: Value) -> Response {
         .get_template(template)
         .and_then(|t| t.render(&ctx))
     {
-        Ok(html) => Html(html).into_response(),
+        Ok(html) => {
+            let mut res = Html(html).into_response();
+            let h = res.headers_mut();
+            // Scripts only from /admin/static/; inline styles stay allowed
+            // for bar widths.
+            h.insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(
+                    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+                     object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+                ),
+            );
+            h.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            h.insert(
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("same-origin"),
+            );
+            h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+            res
+        }
         Err(e) => server_error(format!("{e:#}")),
     }
 }
@@ -351,7 +585,7 @@ fn login_page(
     let mut res = render(
         app,
         "login.html",
-        json!({"title": "Log in", "heading": SITE_HEADER, "csrf_token": csrf, "next": next,
+        json!({"title": "Log in", "heading": "Log in", "csrf_token": csrf, "next": next,
                "username": username, "error": error}),
     );
     if error.is_some() {
@@ -444,8 +678,12 @@ async fn logout(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Resp
 async fn index(State(app): State<App>, headers: HeaderMap) -> AdminResult {
     let ctx = Ctx::staff(&app, &headers, "/admin/").await?;
     let mut apps: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+    let mut visible = Vec::new();
     for m in app.registry.all().filter(|m| !m.admin.hidden) {
         let view = ctx.can_view(m);
+        if view {
+            visible.push(m.label.clone());
+        }
         let add = ctx.can(m, "add") && !m.admin.no_add;
         if !(view || add) {
             continue;
@@ -468,13 +706,23 @@ async fn index(State(app): State<App>, headers: HeaderMap) -> AdminResult {
         .collect();
     let (recent, _) = app.queue.recent(0, 8).await.unwrap_or_default();
     let pending = app.queue.pending().await.unwrap_or(0);
+    let actions: Vec<Value> = audit::recent(&app, &visible, None, 10)
+        .await
+        .iter()
+        .map(entry_json)
+        .collect();
     Ok(ctx
         .render(
             "index.html",
             json!({"title": "Site administration", "heading": "Site administration", "apps": apps,
-                   "recent_tasks": recent, "queue": {"pending": pending, "memory": app.queue.is_memory()}}),
+                   "recent_tasks": recent, "recent_actions": actions, "queue": {"pending": pending, "memory": app.queue.is_memory()}}),
         )
         .await)
+}
+
+/// Only http(s) URLs become links (never `javascript:` and the like).
+pub(crate) fn is_web_url(s: &str) -> bool {
+    url::Url::parse(s).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
 }
 
 fn app_name(label: &str) -> String {
@@ -1071,6 +1319,19 @@ async fn changelist(
     let cells = resolve_columns(&app, &meta, &docs, &display)
         .await
         .map_err(server_error)?;
+    let url_cols: Vec<bool> = display
+        .iter()
+        .map(|p| {
+            app.registry
+                .resolve_lookup(&meta, p)
+                .ok()
+                .and_then(|c| {
+                    c.last()
+                        .map(|(_, f)| matches!(f.kind, FieldKind::Url { .. }))
+                })
+                .unwrap_or(false)
+        })
+        .collect();
     let rows: Vec<Value> = docs
         .iter()
         .zip(cells)
@@ -1078,7 +1339,12 @@ async fn changelist(
             let id = d.get_object_id("_id").unwrap_or_default();
             let mut cells: Vec<Value> = cells
                 .into_iter()
-                .map(|(t, b)| json!({"text": t, "bool": b, "title": t}))
+                .enumerate()
+                .map(|(i, (t, b))| {
+                    let href =
+                        (url_cols.get(i) == Some(&true) && is_web_url(&t)).then(|| t.clone());
+                    json!({"text": t, "bool": b, "title": t, "href": href})
+                })
                 .collect();
             // The first column links to the object: never empty.
             if let Some(first) = cells.first_mut()
@@ -1313,8 +1579,15 @@ async fn changelist_action(
             ids: ids.iter().filter_map(|b| b.as_object_id()).collect(),
             username: ctx.user.username.clone(),
         };
+        let targets = Objects::new(app.clone(), meta.clone())
+            .all(doc! {"_id": {"$in": ids.clone()}})
+            .await
+            .unwrap_or_default();
         match (a.run)(req).await {
-            Ok(msg) => ctx.message("success", msg).await,
+            Ok(msg) => {
+                audit::record_many(&app, &ctx.user.username, &meta, &targets, a.name, &msg).await;
+                ctx.message("success", msg).await
+            }
             Err(e) => {
                 tracing::error!(action = a.name, error = %format!("{e:#}"), "admin action failed");
                 ctx.message("error", format!("{} failed: {e}", a.label))
@@ -1337,8 +1610,21 @@ async fn changelist_action(
         }
     }
     if form.get("post") == Some("yes") {
+        let targets = objects
+            .all(doc! {"_id": {"$in": ids.clone()}})
+            .await
+            .unwrap_or_default();
         return match objects.delete_where(doc! {"_id": {"$in": ids}}).await {
             Ok(n) => {
+                audit::record_many(
+                    &app,
+                    &ctx.user.username,
+                    &meta,
+                    &targets,
+                    audit::DELETE,
+                    "Deleted.",
+                )
+                .await;
                 ctx.message(
                     "success",
                     format!(
@@ -1535,6 +1821,15 @@ async fn delete_confirm(
         .await
     {
         Ok(_) => {
+            audit::record(
+                &app,
+                &ctx.user.username,
+                &meta,
+                Some((d.get_object_id("_id").unwrap(), name.clone())),
+                audit::DELETE,
+                "Deleted.",
+            )
+            .await;
             ctx.message(
                 "success",
                 format!(
@@ -1684,6 +1979,15 @@ async fn user_password_change(
         .then(|| ctx.identity.session_key())
         .flatten();
     session::delete_for_user(&app, target.id, keep).await;
+    audit::record(
+        &app,
+        &ctx.user.username,
+        &meta,
+        Some((target.id, name.clone())),
+        audit::CHANGE,
+        "Changed password.",
+    )
+    .await;
     ctx.message("success", "Password changed successfully.")
         .await;
     Ok(Redirect::to(&change_url(&meta, &target.id)).into_response())

@@ -1,11 +1,11 @@
 {% extends "base.html" %}
+{% block tools %}<a href="{{ export_url }}" class="exportlink">Export CSV</a>{% if add_url %}<a href="{{ add_url }}" class="addlink">Add {{ verbose_name }}</a>{% endif %}{% endblock %}
 {% block content %}
-<div class="object-tools"><a href="{{ export_url }}" class="exportlink">Export CSV</a>{% if add_url %}<a href="{{ add_url }}" class="addlink">Add {{ verbose_name }}</a>{% endif %}</div>
 <div class="changelist {% if filters %}filtered{% endif %}">
   <div class="results-area">
     {% if search_enabled %}
-    <form method="get" class="search">
-      <input type="text" name="q" value="{{ q }}" placeholder="Search" autofocus>
+    <form method="get" class="search" role="search">
+      <input type="search" name="q" id="searchbar" value="{{ q }}" placeholder="Search {{ verbose_name_plural }}" aria-label="Search {{ verbose_name_plural }}">
       {% for k, v in keep_params %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
       <input type="submit" value="Search">
       {% if q %}<span class="small">{{ count }} result{{ count|pluralize }} (<a href="{{ reset_search_url }}">{{ total }} total</a>)</span>{% endif %}
@@ -15,46 +15,52 @@
       <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
       {% if actions %}
       <div class="actions">
-        <label>Action: <select name="action"><option value="">---------</option>{% for a in actions %}<option value="{{ a.name }}">{{ a.label }}</option>{% endfor %}</select></label>
+        <label>Action <select name="action" id="action-select"><option value="">Choose an action…</option>{% for a in actions %}<option value="{{ a.name }}">{{ a.label }}</option>{% endfor %}</select></label>
         <button type="submit" name="index" value="0">Go</button>
-        <span class="small">{{ rows|length }} of {{ count }} selected on this page when checked</span>
+        <span id="selected-count" aria-live="polite"></span>
+        <span class="small">{{ rows|length }} on this page</span>
       </div>
       {% endif %}
-      <div class="table-scroll"><table id="result_list">
+      <div class="table-scroll"><table id="result_list" class="stack">
         <thead><tr>
-          {% if actions %}<th class="action-checkbox"><input type="checkbox" id="toggle" onclick="for (const c of document.querySelectorAll('.action-select')) c.checked = this.checked"></th>{% endif %}
-          {% for c in columns %}<th class="{{ 'num' if c.num }}">{% if c.sort_url %}<a href="{{ c.sort_url }}">{{ c.label }}{% if c.sorted == "asc" %} ▲{% elif c.sorted == "desc" %} ▼{% endif %}</a>{% else %}{{ c.label }}{% endif %}</th>{% endfor %}
+          {% if actions %}<th class="action-checkbox"><input type="checkbox" id="toggle" aria-label="Select all on this page"></th>{% endif %}
+          {% for c in columns %}<th class="{{ 'num' if c.num }}{{ ' sorted' if c.sorted }}" scope="col"{% if c.sorted %} aria-sort="{{ 'ascending' if c.sorted == 'asc' else 'descending' }}"{% endif %}>{% if c.sort_url %}<a href="{{ c.sort_url }}">{{ c.label }}{% if c.sorted == "asc" %} ▲{% elif c.sorted == "desc" %} ▼{% endif %}</a>{% else %}{{ c.label }}{% endif %}</th>{% endfor %}
         </tr></thead>
         <tbody>
         {% for r in rows %}
           <tr>
-            {% if actions %}<td class="action-checkbox"><input type="checkbox" name="_selected_action" value="{{ r.id }}" class="action-select"></td>{% endif %}
+            {% if actions %}<td class="action-checkbox"><input type="checkbox" name="_selected_action" value="{{ r.id }}" class="action-select" aria-label="Select {{ r.cells[0].text }}"></td>{% endif %}
             {% for cell in r.cells %}
-              {% if loop.first %}<th><a href="{{ r.url }}">{{ cell.text }}</a></th>
-              {% elif cell.bool is not none %}<td><span class="bool {{ 'yes' if cell.bool else 'no' }}">{{ 'Yes' if cell.bool else 'No' }}</span></td>
-              {% else %}<td title="{{ cell.title }}" class="{{ 'num' if columns[loop.index0].num }}{{ 'date' if columns[loop.index0].date }}">{{ cell.text }}</td>{% endif %}
+              {% set label = columns[loop.index0].label %}
+              {% if loop.first %}<th scope="row" data-l="{{ label }}"><a href="{{ r.url }}">{{ cell.text }}</a></th>
+              {% elif cell.bool is not none %}<td data-l="{{ label }}"><span class="bool {{ 'yes' if cell.bool else 'no' }}">{{ 'Yes' if cell.bool else 'No' }}</span></td>
+              {% elif cell.href %}<td data-l="{{ label }}"><a href="{{ cell.href }}" class="ext" target="_blank" rel="noopener noreferrer" title="{{ cell.title }}">Open</a></td>
+              {% else %}<td data-l="{{ label }}" title="{{ cell.title }}" class="{{ 'num' if columns[loop.index0].num }}{{ 'date' if columns[loop.index0].date }}{{ ' blank' if cell.text in ['', '-'] }}">{{ cell.text }}</td>{% endif %}
             {% endfor %}
           </tr>
         {% else %}
-          <tr><td colspan="{{ columns|length + 1 }}">No {{ verbose_name_plural }} found.</td></tr>
+          <tr><td colspan="{{ columns|length + 1 }}" class="empty">No {{ verbose_name_plural }} found.</td></tr>
         {% endfor %}
         </tbody>
       </table></div>
     </form>
-    <p class="paginator">
-      {% for p in pages %}{% if p.current %}<span class="this-page">{{ p.label }}</span>{% elif p.url %}<a href="{{ p.url }}">{{ p.label }}</a>{% else %}…{% endif %} {% endfor %}
-      {{ count }} {{ verbose_name if count == 1 else verbose_name_plural }}
-    </p>
+    <nav class="paginator" aria-label="Pages">
+      {% for p in pages %}{% if p.current %}<span class="this-page" aria-current="page">{{ p.label }}</span>{% elif p.url %}<a href="{{ p.url }}">{{ p.label }}</a>{% else %}<span>…</span>{% endif %}{% endfor %}
+      <span>{{ count }} {{ verbose_name if count == 1 else verbose_name_plural }}</span>
+    </nav>
   </div>
   {% if filters %}
-  <aside id="changelist-filter">
-    <h2>Filter</h2>
+  {% set active = filters|selectattr("active")|list|length %}
+  <details id="changelist-filter" class="card" open>
+    <summary>Filters{% if active %}<span class="active-count">{{ active }} on</span>{% endif %}</summary>
+    <div class="filters-body" id="changelist-filter-body">
     {% if clear_filters_url %}<p class="clear-filters"><a href="{{ clear_filters_url }}">✖ Clear all filters</a></p>{% endif %}
     {% for f in filters %}
       <h3 class="{{ 'active' if f.active }}">By {{ f.title }}</h3>
-      <ul>{% for c in f.choices %}<li class="{{ 'selected' if c.selected }}{{ ' none' if c.count == 0 }}"><a href="{{ c.url }}">{{ c.label }}</a>{% if c.count is not none %} <span class="facet">{{ c.count }}</span>{% endif %}</li>{% endfor %}</ul>
+      <ul>{% for c in f.choices %}<li class="{{ 'selected' if c.selected }}{{ ' none' if c.count == 0 }}"><a href="{{ c.url }}"{% if c.selected %} aria-current="true"{% endif %}><span>{{ c.label }}</span>{% if c.count is not none %} <span class="facet">{{ c.count }}</span>{% endif %}</a></li>{% endfor %}</ul>
     {% endfor %}
-  </aside>
+    </div>
+  </details>
   {% endif %}
 </div>
 {% endblock %}

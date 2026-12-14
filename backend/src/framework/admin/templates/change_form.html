@@ -1,6 +1,6 @@
 {% extends "base.html" %}
+{% block tools %}{% for t in object_tools %}<a href="{{ t.url }}"{% if t.url[:4] == "http" %} class="ext" target="_blank" rel="noopener noreferrer"{% endif %}>{{ t.label }}</a>{% endfor %}{% endblock %}
 {% block content %}
-{% if object_tools %}<div class="object-tools">{% for t in object_tools %}<a href="{{ t.url }}">{{ t.label }}</a>{% endfor %}</div>{% endif %}
 {% if errors %}<p class="errornote">Please correct the error{{ errors|length|pluralize }} below.</p>{% endif %}
 {% for e in non_field_errors %}<p class="errornote">{{ e }}</p>{% endfor %}
 <form method="post" novalidate>
