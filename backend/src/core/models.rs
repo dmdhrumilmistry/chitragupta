@@ -288,8 +288,23 @@ pub fn register(b: &mut AppBuilder) {
             )
             .field(Field::char("triaged_by", 150).optional().read_only())
             .field(Field::datetime("triaged_at").optional().read_only())
+            .field(
+                Field::foreign_key("assignee", crate::framework::auth::USER, OnDelete::SetNull)
+                    .optional()
+                    .help("Who is fixing it."),
+            )
+            .field(
+                Field::datetime("due_at")
+                    .optional()
+                    .read_only()
+                    .deadline()
+                    .verbose("due")
+                    .help("When the fix is due, from SLA_DAYS and the severity. Empty once closed."),
+            )
             .ordering(&["-created_at"])
             .index(&["repo", "fingerprint"])
+            .index(&["assignee"])
+            .index(&["due_at"])
             .display(|d| format!("SecretScanResult({}, {})", s(d, "file_path"), s(d, "secret_type")))
             .admin(AdminOptions {
                 list_display: vec![
@@ -298,6 +313,8 @@ pub fn register(b: &mut AppBuilder) {
                     "repo",
                     "is_verified",
                     "severity",
+                    "due_at",
+                    "assignee",
                     "is_false_positive",
                     "is_rotated",
                     "created_at",
@@ -315,10 +332,13 @@ pub fn register(b: &mut AppBuilder) {
                     "is_false_positive",
                     "is_rotated",
                     "source",
+                    "due_at",
+                    "assignee",
                 ],
                 list_per_page: 100,
                 actions: super::triage::secret_actions(),
                 links: Some(secret_links),
+                open_query: "is_rotated=false&is_false_positive=false",
                 ..Default::default()
             })
             .api(ApiOptions {
@@ -334,6 +354,7 @@ pub fn register(b: &mut AppBuilder) {
                     "is_rotated",
                     "fingerprint",
                     "source",
+                    "assignee__username",
                 ],
                 expand: vec!["repo"],
                 cache: true,
@@ -378,7 +399,24 @@ pub fn register(b: &mut AppBuilder) {
             .field(Field::json("raw_data").optional())
             .field(Field::char("triaged_by", 150).optional().read_only())
             .field(Field::datetime("triaged_at").optional().read_only())
+            .field(
+                Field::foreign_key("assignee", crate::framework::auth::USER, OnDelete::SetNull)
+                    .optional()
+                    .help("Who is fixing it."),
+            )
+            .field(
+                Field::datetime("due_at")
+                    .optional()
+                    .read_only()
+                    .deadline()
+                    .verbose("due")
+                    .help(
+                        "When the fix is due, from SLA_DAYS and the severity. Empty once closed.",
+                    ),
+            )
             .unique_together(&["asset", "source", "external_id"])
+            .index(&["assignee"])
+            .index(&["due_at"])
             .ordering(&["-created_at"])
             .display(|d| {
                 format!(
@@ -399,6 +437,8 @@ pub fn register(b: &mut AppBuilder) {
                     "title",
                     "severity",
                     "state",
+                    "due_at",
+                    "assignee",
                     "line_number",
                     "package_name",
                     "affected_version",
@@ -424,11 +464,14 @@ pub fn register(b: &mut AppBuilder) {
                     "source",
                     "asset__repo",
                     "asset__repo__owner__name",
+                    "due_at",
+                    "assignee",
                     "last_seen_at",
                     "created_at",
                 ],
                 list_per_page: 100,
                 actions: super::triage::vulnerability_actions(),
+                open_query: "state__in=open,in_progress",
                 ..Default::default()
             })
             .api(ApiOptions {
@@ -442,6 +485,7 @@ pub fn register(b: &mut AppBuilder) {
                     "state",
                     "package_name",
                     "ghsa_id",
+                    "assignee__username",
                 ],
                 expand: vec!["asset"],
                 cache: true,

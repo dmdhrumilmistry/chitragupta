@@ -56,6 +56,14 @@ pub struct Settings {
     /// Beat schedule: entry name -> (task, cron expression).
     pub schedule: BTreeMap<String, (String, String)>,
 
+    /// Days an open finding has to be fixed, by severity (`SLA_DAYS`). A live
+    /// secret counts as critical; a severity missing here has no deadline.
+    pub sla_days: BTreeMap<String, u32>,
+    /// Failed logins of one username before it is locked (0: never).
+    pub login_max_failures: u32,
+    /// How long a locked username stays locked.
+    pub login_lockout: Duration,
+
     pub github: GitHubSettings,
     pub scan: ScanSettings,
     pub alerts: AlertSettings,
@@ -85,6 +93,9 @@ pub struct AlertSettings {
     /// Lowest vulnerability severity announced (`info` ... `critical`).
     pub min_severity: String,
     pub secrets: SecretAlerts,
+    /// Public address of this site (`https://chitragupta.example.com`):
+    /// digests link to its pages.
+    pub site_url: Option<String>,
 }
 
 impl Default for AlertSettings {
@@ -95,6 +106,7 @@ impl Default for AlertSettings {
             webhook_secret: None,
             min_severity: "high".into(),
             secrets: SecretAlerts::Live,
+            site_url: None,
         }
     }
 }
@@ -170,7 +182,37 @@ pub const DEFAULT_SCHEDULE: &[(&str, &str, &str)] = &[
         "reverify_open_secrets",
         "0 3 * * *",
     ),
+    ("update_due_dates", "update_due_dates", "30 4 * * *"),
+    // Mondays at 08:00 UTC.
+    ("send_digest", "send_digest", "0 8 * * 1"),
 ];
+
+/// The default `SLA_DAYS`.
+pub const DEFAULT_SLA_DAYS: &str = "critical=7,high=30,medium=90,low=180";
+
+/// `critical=7,high=30,...`; `off` (or empty) for no deadlines.
+pub fn parse_sla_days(v: &str) -> Result<BTreeMap<String, u32>> {
+    let mut out = BTreeMap::new();
+    let v = v.trim();
+    if v.is_empty() || v.eq_ignore_ascii_case("off") {
+        return Ok(out);
+    }
+    for part in v.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (sev, days) = part
+            .split_once('=')
+            .with_context(|| format!("SLA_DAYS: `{part}` is not severity=days"))?;
+        let sev = sev.trim().to_ascii_lowercase();
+        if !["critical", "high", "medium", "low", "info", "unknown"].contains(&sev.as_str()) {
+            bail!("SLA_DAYS: unknown severity `{sev}`");
+        }
+        let days: u32 = days
+            .trim()
+            .parse()
+            .with_context(|| format!("SLA_DAYS: `{part}` needs a whole number of days"))?;
+        out.insert(sev, days);
+    }
+    Ok(out)
+}
 
 fn var(names: &[&str]) -> Option<String> {
     names
@@ -319,6 +361,11 @@ impl Settings {
             task_time_limit: Duration::from_secs(number(&["TASK_TIME_LIMIT"], 30 * 60)?),
             task_result_ttl: Duration::from_secs(number(&["TASK_RESULT_TTL"], 7 * 24 * 3600)?),
             schedule,
+            sla_days: parse_sla_days(
+                &var(&["SLA_DAYS"]).unwrap_or_else(|| DEFAULT_SLA_DAYS.into()),
+            )?,
+            login_max_failures: number(&["LOGIN_MAX_FAILURES"], 5u32)?,
+            login_lockout: Duration::from_secs(number(&["LOGIN_LOCKOUT_SECONDS"], 15 * 60)?),
             github: GitHubSettings {
                 api_url: var(&["GITHUB_API_URL"])
                     .unwrap_or_else(|| "https://api.github.com".into())
@@ -367,6 +414,7 @@ impl Settings {
                     "off" => SecretAlerts::Off,
                     _ => anyhow::bail!("ALERT_SECRETS must be live, all or off"),
                 },
+                site_url: var(&["SITE_URL"]).map(|u| u.trim_end_matches('/').to_string()),
             },
             log_json: var(&["LOG_FORMAT"]).is_some_and(|v| v.eq_ignore_ascii_case("json")),
         })
@@ -397,6 +445,9 @@ impl Settings {
             task_time_limit: Duration::from_secs(60),
             task_result_ttl: Duration::from_secs(3600),
             schedule: BTreeMap::new(),
+            sla_days: parse_sla_days(DEFAULT_SLA_DAYS).unwrap(),
+            login_max_failures: 5,
+            login_lockout: Duration::from_secs(900),
             github: GitHubSettings {
                 api_url: "https://api.github.com".into(),
                 ..Default::default()
@@ -469,6 +520,23 @@ fn strip_port(host: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sla_days_parse() {
+        let d = parse_sla_days(DEFAULT_SLA_DAYS).unwrap();
+        assert_eq!(d.get("critical"), Some(&7));
+        assert_eq!(d.get("low"), Some(&180));
+        assert!(!d.contains_key("info"));
+        assert_eq!(
+            parse_sla_days(" High = 14 ").unwrap().get("high"),
+            Some(&14)
+        );
+        assert!(parse_sla_days("off").unwrap().is_empty());
+        assert!(parse_sla_days("").unwrap().is_empty());
+        assert!(parse_sla_days("urgent=1").is_err());
+        assert!(parse_sla_days("high=soon").is_err());
+        assert!(parse_sla_days("high").is_err());
+    }
 
     #[test]
     fn allowed_hosts_match_like_django() {

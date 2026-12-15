@@ -270,17 +270,60 @@ pub async fn set_password(app: &App, user_id: ObjectId, raw: &str) -> Result<(),
 }
 
 /// Check credentials; upgrades old hashes and records `last_login` on success.
+fn failures_key(username: &str) -> String {
+    format!("login-failures:{}", hash_key(&username.to_lowercase()))
+}
+
+/// Whether `username` is locked after too many failed logins
+/// (`LOGIN_MAX_FAILURES` within `LOGIN_LOCKOUT_SECONDS`).
+pub async fn is_locked(app: &App, username: &str) -> bool {
+    let max = app.settings.login_max_failures;
+    max > 0
+        && app
+            .cache
+            .get_raw(&failures_key(username))
+            .await
+            .and_then(|v| v.parse::<i64>().ok())
+            .is_some_and(|n| n >= max as i64)
+}
+
+async fn login_failed(app: &App, username: &str) {
+    if app.settings.login_max_failures == 0 {
+        return;
+    }
+    let n = app
+        .cache
+        .incr_expiring(&failures_key(username), app.settings.login_lockout)
+        .await;
+    if n == app.settings.login_max_failures as i64 {
+        tracing::warn!(
+            username,
+            minutes = app.settings.login_lockout.as_secs() / 60,
+            "too many failed logins: username locked"
+        );
+    }
+}
+
+/// Check a username and password. Failures are counted per username; once
+/// it is locked, even the right password is refused until the lock expires.
 pub async fn authenticate(app: &App, username: &str, password: &str) -> Option<User> {
+    if is_locked(app, username).await {
+        let _ = hashers::check_password(password, DUMMY_HASH.as_str());
+        return None;
+    }
     let objects = User::objects(app);
     let Ok(Some(user)) = objects.find_one(doc! {"username": username}).await else {
         // Spend the same time as a real check so usernames cannot be probed.
         let _ = hashers::check_password(password, DUMMY_HASH.as_str());
+        login_failed(app, username).await;
         return None;
     };
     let checked = hashers::check_password(password, &user.password);
     if !checked.valid || !user.is_active {
+        login_failed(app, username).await;
         return None;
     }
+    app.cache.delete(&failures_key(username)).await;
     let mut set = doc! {"last_login": bson::DateTime::now()};
     if checked.needs_upgrade {
         set.insert("password", hashers::make_password(password));

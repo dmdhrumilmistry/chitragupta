@@ -96,6 +96,9 @@ pub struct Field {
     /// Checks of a cleaned value (Django's `validators`): an error message,
     /// or nothing.
     pub validators: Vec<Validator>,
+    /// A date in the future that work is due by: the admin filters it by
+    /// overdue and upcoming instead of by how long ago.
+    pub deadline: bool,
 }
 
 pub type Validator = fn(&Bson) -> Result<(), String>;
@@ -133,7 +136,14 @@ impl Field {
             sensitive: false,
             help_text: "",
             validators: Vec::new(),
+            deadline: false,
         }
+    }
+
+    /// See [`Field::deadline`](Self#structfield.deadline).
+    pub fn deadline(mut self) -> Self {
+        self.deadline = true;
+        self
     }
 
     pub fn validator(mut self, v: Validator) -> Self {
@@ -280,6 +290,10 @@ pub struct AdminOptions {
     pub actions: Vec<AdminAction>,
     /// Links shown on an object's page: (label, url).
     pub links: Option<LinksFn>,
+    /// The change list's query string for objects that still need work
+    /// (`state__in=open,in_progress`): the home page counts the open ones
+    /// assigned to each user (models with an `assignee` user field).
+    pub open_query: &'static str,
 }
 
 /// What an admin action receives.

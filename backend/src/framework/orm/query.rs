@@ -55,6 +55,29 @@ pub async fn exact_filter(
         .map_err(|e| e.to_string())
 }
 
+/// `path` is one of the comma-separated values (`?state__in=open,in_progress`).
+pub async fn in_filter(
+    app: &App,
+    meta: &Arc<ModelMeta>,
+    path: &str,
+    raw: &str,
+) -> Result<Document, String> {
+    let chain = app
+        .registry
+        .resolve_lookup(meta, path)
+        .map_err(|e| e.to_string())?;
+    let (_, field) = chain.last().unwrap();
+    let values = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| super::value::query_value(field, v))
+        .collect::<Result<Vec<Bson>, String>>()?;
+    chain_filter(app, &chain, Bson::Document(doc! {"$in": values}))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// `path` is null (`true`) or set (`false`).
 pub async fn isnull_filter(
     app: &App,

@@ -43,6 +43,20 @@ fn allowed(u: &User) -> bool {
 #[derive(serde::Deserialize)]
 struct Period {
     days: Option<String>,
+    /// Only this repository (an id).
+    repo: Option<String>,
+}
+
+/// `?repo=`: the repository and its `owner/name`; Err when it is not one.
+async fn scoped_repo(app: &App, p: &Period) -> Result<Option<(ObjectId, String)>, ()> {
+    let Some(raw) = p.repo.as_deref().filter(|r| !r.is_empty()) else {
+        return Ok(None);
+    };
+    let id = ObjectId::parse_str(raw).map_err(|_| ())?;
+    match repo_names(app, vec![Bson::ObjectId(id)]).await {
+        Ok(names) => names.get(&id).map(|n| Some((id, n.clone()))).ok_or(()),
+        Err(_) => Err(()),
+    }
 }
 
 /// `?days=`, one of [`PERIODS`]; anything else means the default.
@@ -62,11 +76,16 @@ async fn api(
     match identity.user() {
         None => Err(ApiError::not_authenticated()),
         Some(u) if !allowed(u) => Err(ApiError::forbidden()),
-        Some(_) => Ok(Json(
-            stats(&app, period(&p))
+        Some(_) => {
+            let repo = scoped_repo(&app, &p)
                 .await
-                .map_err(|e| ApiError::internal(format!("{e:#}")))?,
-        )),
+                .map_err(|_| ApiError::not_found())?;
+            Ok(Json(
+                stats(&app, period(&p), repo.map(|r| r.0))
+                    .await
+                    .map_err(|e| ApiError::internal(format!("{e:#}")))?,
+            ))
+        }
     }
 }
 
@@ -84,7 +103,14 @@ async fn page(
         )
             .into_response());
     }
-    let mut s = match stats(&app, days).await {
+    let Ok(repo) = scoped_repo(&app, &p).await else {
+        return Err((
+            axum::http::StatusCode::NOT_FOUND,
+            axum::response::Html("<h1>Not Found</h1><p>No such repository.</p>"),
+        )
+            .into_response());
+    };
+    let mut s = match stats(&app, days, repo.as_ref().map(|r| r.0)).await {
         Ok(s) => s,
         Err(e) => {
             tracing::error!(error = %format!("{e:#}"), "dashboard");
@@ -118,15 +144,52 @@ async fn page(
             }
         }
     }
+    let repo_q = repo
+        .as_ref()
+        .map(|(id, _)| format!("&repo={}", id.to_hex()))
+        .unwrap_or_default();
     s["periods"] = json!(
         PERIODS
             .iter()
-            .map(|d| json!({"days": d, "url": format!("{URL}?days={d}"), "selected": *d == days}))
+            .map(|d| json!({"days": d, "url": format!("{URL}?days={d}{repo_q}"), "selected": *d == days}))
             .collect::<Vec<_>>()
     );
-    s["title"] = json!("Security overview");
-    s["heading"] = json!("Security overview");
-    s["breadcrumbs"] = json!([{"label": "Security overview"}]);
+    match &repo {
+        Some((id, name)) => {
+            let id = id.to_hex();
+            s["title"] = json!(format!("Security overview: {name}"));
+            s["heading"] = json!(format!("Security overview: {name}"));
+            s["breadcrumbs"] = json!([
+                {"label": "Security overview", "url": URL},
+                {"label": name},
+            ]);
+            // Filters that keep the admin's lists to this repository.
+            s["scope"] = json!({
+                "id": id,
+                "name": name,
+                "secrets": format!("repo={id}&"),
+                "vulns": format!("asset__repo={id}&"),
+                "api": format!("&repo={id}"),
+            });
+        }
+        None => {
+            s["title"] = json!("Security overview");
+            s["heading"] = json!("Security overview");
+            s["breadcrumbs"] = json!([{"label": "Security overview"}]);
+            s["scope"] = json!({"secrets": "", "vulns": "", "api": ""});
+        }
+    }
+    // Deadlines in severity order (the JSON map is alphabetical).
+    s["sla_list"] = json!(
+        ["critical", "high", "medium", "low", "info", "unknown"]
+            .iter()
+            .filter_map(|sev| app
+                .settings
+                .sla_days
+                .get(*sev)
+                .map(|d| json!({"severity": sev, "days": d})))
+            .collect::<Vec<_>>()
+    );
     s["generated_label"] = json!(chrono::Utc::now().format("%Y-%m-%d %H:%M UTC").to_string());
     for t in ["secrets", "vulnerabilities"] {
         let max = s["trend"][t]
@@ -181,14 +244,14 @@ async fn breakdown(c: &Collection<Document>, filter: Document, field: &str) -> R
 }
 
 /// Documents created per day over the last `days` days, zeros kept.
-async fn trend(c: &Collection<Document>, days: u64) -> Result<Vec<Value>> {
+async fn trend(c: &Collection<Document>, days: u64, scope: &Document) -> Result<Vec<Value>> {
     let today = chrono::Utc::now().date_naive();
     let first = today - chrono::Days::new(days - 1);
     let since = first.and_hms_opt(0, 0, 0).unwrap().and_utc();
     let rows = aggregate(
         c,
         vec![
-            doc! {"$match": {"created_at": {"$gte": mongodb::bson::DateTime::from_chrono(since)}}},
+            doc! {"$match": with(doc! {"created_at": {"$gte": mongodb::bson::DateTime::from_chrono(since)}}, scope)},
             doc! {"$group": {
                 "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$created_at"}},
                 "count": {"$sum": 1},
@@ -244,8 +307,44 @@ async fn repo_names(app: &App, ids: Vec<Bson>) -> Result<HashMap<ObjectId, Strin
         .collect())
 }
 
+/// `filter` restricted to `scope`.
+fn with(mut filter: Document, scope: &Document) -> Document {
+    for (k, v) in scope {
+        filter.insert(k.clone(), v.clone());
+    }
+    filter
+}
+
+/// What the overview covers: everything, or one repository.
+struct Scope {
+    repos: Document,
+    secrets: Document,
+    vulns: Document,
+}
+
+async fn scope(app: &App, repo: Option<ObjectId>) -> Result<Scope> {
+    Ok(match repo {
+        None => Scope {
+            repos: doc! {},
+            secrets: doc! {},
+            vulns: doc! {},
+        },
+        Some(id) => {
+            let assets = app.objects(ASSET)?.ids(doc! {"repo_id": id}).await?;
+            Scope {
+                repos: doc! {"_id": id},
+                secrets: doc! {"repo_id": id},
+                vulns: doc! {"asset_id": {"$in": assets}},
+            }
+        }
+    })
+}
+
 /// Every number of the overview; trends and "new" counts cover `days`.
-pub async fn stats(app: &App, days: u64) -> Result<Value> {
+/// With `repo`, only that repository's.
+pub async fn stats(app: &App, days: u64, repo: Option<ObjectId>) -> Result<Value> {
+    let sc = scope(app, repo).await?;
+    let (rs, ss, vs) = (&sc.repos, &sc.secrets, &sc.vulns);
     let since = mongodb::bson::DateTime::from_chrono(
         chrono::Utc::now() - chrono::Duration::days(days as i64),
     );
@@ -255,13 +354,21 @@ pub async fn stats(app: &App, days: u64) -> Result<Value> {
     let secrets = app.objects(SECRET_SCAN_RESULT)?.collection();
     let vulns = app.objects(VULNERABILITY)?.collection();
 
-    let total_repos = count(&repos, doc! {}).await?;
-    let scanned = count(&repos, doc! {"last_scanned_at": {"$type": "date"}}).await?;
-    let scanned_this_week = count(&repos, doc! {"last_scanned_at": {"$gte": week_ago}}).await?;
+    let total_repos = count(&repos, rs.clone()).await?;
+    let scanned = count(
+        &repos,
+        with(doc! {"last_scanned_at": {"$type": "date"}}, rs),
+    )
+    .await?;
+    let scanned_this_week = count(
+        &repos,
+        with(doc! {"last_scanned_at": {"$gte": week_ago}}, rs),
+    )
+    .await?;
     let recent_scans: Vec<Value> = app
         .objects(REPO)?
         .find(
-            doc! {"last_scanned_at": {"$type": "date"}},
+            with(doc! {"last_scanned_at": {"$type": "date"}}, rs),
             crate::framework::orm::FindOptions {
                 sort: Some(doc! {"last_scanned_at": -1}),
                 skip: None,
@@ -282,7 +389,7 @@ pub async fn stats(app: &App, days: u64) -> Result<Value> {
         .collect();
     let owners = count(&app.objects(REPO_OWNER)?.collection(), doc! {}).await?;
 
-    let open = open_secrets();
+    let open = with(open_secrets(), ss);
     let mut live = open.clone();
     live.insert("is_verified", true);
     let top_secret_repos = aggregate(
@@ -324,13 +431,24 @@ pub async fn stats(app: &App, days: u64) -> Result<Value> {
     let age = secret_age(&secrets, &open).await?;
     let mean_days_to_rotate = mean_days(
         &secrets,
-        doc! {"rotated_at": {"$gte": since}, "created_at": {"$type": "date"}},
+        with(
+            doc! {"rotated_at": {"$gte": since}, "created_at": {"$type": "date"}},
+            ss,
+        ),
         "$rotated_at",
     )
     .await?;
     let oldest_live = oldest_live(app, live.clone()).await?;
 
-    let open_vulns = doc! {"state": "open"};
+    let open_vulns = with(doc! {"state": "open"}, vs);
+    let overdue = super::sla::overdue();
+    let soon = {
+        let now = chrono::Utc::now();
+        doc! {"due_at": {
+            "$gte": mongodb::bson::DateTime::from_chrono(now),
+            "$lt": mongodb::bson::DateTime::from_chrono(now + chrono::Duration::days(7)),
+        }}
+    };
     let order = ["critical", "high", "medium", "low", "info", "unknown"];
     let mut by_severity = breakdown(&vulns, open_vulns.clone(), "severity").await?;
     by_severity.sort_by_key(|v| {
@@ -409,13 +527,16 @@ pub async fn stats(app: &App, days: u64) -> Result<Value> {
             "owners": owners,
         },
         "secrets": {
-            "total": count(&secrets, doc! {}).await?,
+            "total": count(&secrets, ss.clone()).await?,
             "open": count(&secrets, open.clone()).await?,
             "live": count(&secrets, live).await?,
-            "rotated": count(&secrets, doc! {"is_rotated": true}).await?,
-            "false_positives": count(&secrets, doc! {"is_false_positive": true}).await?,
-            "new_in_period": count(&secrets, doc! {"created_at": {"$gte": since}}).await?,
-            "rotated_in_period": count(&secrets, doc! {"rotated_at": {"$gte": since}}).await?,
+            "rotated": count(&secrets, with(doc! {"is_rotated": true}, ss)).await?,
+            "false_positives": count(&secrets, with(doc! {"is_false_positive": true}, ss)).await?,
+            "new_in_period": count(&secrets, with(doc! {"created_at": {"$gte": since}}, ss)).await?,
+            "rotated_in_period": count(&secrets, with(doc! {"rotated_at": {"$gte": since}}, ss)).await?,
+            "overdue": count(&secrets, with(overdue.clone(), ss)).await?,
+            "due_soon": count(&secrets, with(soon.clone(), ss)).await?,
+            "unassigned": count(&secrets, with(doc! {"assignee_id": {"$in": [null]}}, &open)).await?,
             "open_by_source": breakdown(&secrets, open.clone(), "source").await?,
             "age": age,
             "mean_days_to_rotate": mean_days_to_rotate,
@@ -424,19 +545,23 @@ pub async fn stats(app: &App, days: u64) -> Result<Value> {
             "top_detectors": top_detectors,
         },
         "vulnerabilities": {
-            "total": count(&vulns, doc! {}).await?,
+            "total": count(&vulns, vs.clone()).await?,
             "open": count(&vulns, open_vulns.clone()).await?,
-            "new_in_period": count(&vulns, doc! {"created_at": {"$gte": since}}).await?,
+            "new_in_period": count(&vulns, with(doc! {"created_at": {"$gte": since}}, vs)).await?,
+            "overdue": count(&vulns, with(overdue, vs)).await?,
+            "due_soon": count(&vulns, with(soon, vs)).await?,
+            "unassigned": count(&vulns, with(doc! {"assignee_id": {"$in": [null]}}, &open_vulns)).await?,
             "open_by_severity": by_severity,
             "open_by_source": breakdown(&vulns, open_vulns, "source").await?,
-            "by_state": breakdown(&vulns, doc! {}, "state").await?,
+            "by_state": breakdown(&vulns, vs.clone(), "state").await?,
             "top_repositories": top_vuln_repos,
         },
         "trend": {
             "days": days,
-            "secrets": trend(&secrets, days).await?,
-            "vulnerabilities": trend(&vulns, days).await?,
+            "secrets": trend(&secrets, days, ss).await?,
+            "vulnerabilities": trend(&vulns, days, vs).await?,
         },
+        "sla_days": app.settings.sla_days,
     }))
 }
 

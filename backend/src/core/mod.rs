@@ -4,12 +4,14 @@
 
 pub mod alerts;
 pub mod dashboard;
+pub mod digest;
 pub mod github;
 pub mod ignore;
 pub mod models;
 pub mod repo_actions;
 pub mod repo_stats;
 pub mod scanner;
+pub mod sla;
 pub mod sources;
 pub mod tasks;
 pub mod triage;
@@ -28,10 +30,12 @@ use crate::framework::{App, AppBuilder};
 pub fn install(b: &mut AppBuilder) {
     models::register(b);
     ignore::register(b);
+    sla::register(b);
     tasks::register(&mut b.tasks);
     sources::register(&mut b.tasks);
     triage::register(&mut b.tasks);
     repo_stats::register(&mut b.tasks);
+    digest::register(&mut b.tasks);
     b.template("dashboard.html", include_str!("templates/dashboard.html"));
     b.admin_link("Security overview", dashboard::URL);
     b.role(

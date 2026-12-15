@@ -1674,3 +1674,355 @@ async fn audit_log_history_search_and_layout() {
     assert_eq!(s, StatusCode::FORBIDDEN);
     t.finish().await;
 }
+
+#[tokio::test]
+async fn deadlines_assignment_and_repository_scope() {
+    let t = TestApp::new("sla").await;
+    let root = t.user("root", password(), true).await;
+    let session = chitragupta::framework::auth::session::create(&t.app, root.id)
+        .await
+        .unwrap();
+    let csrf = "a".repeat(32);
+    let cookie = format!("sessionid={}; csrftoken={csrf}", session.key);
+    let page = |url: &str| {
+        Request::get(url)
+            .header(header::HOST, "localhost")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let auth = basic("root", password());
+    let owner = t
+        .app
+        .objects(REPO_OWNER)
+        .unwrap()
+        .create(doc! {"name": "acme", "platform": "github"})
+        .await
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+    let mut repos = vec![];
+    for name in ["api", "web"] {
+        let id = t
+            .app
+            .objects(REPO)
+            .unwrap()
+            .create(doc! {"name": name, "owner_id": owner,
+            "https_url": format!("https://github.com/acme/{name}.git"),
+            "ssh_url": format!("git@github.com:acme/{name}.git")})
+            .await
+            .unwrap()
+            .get_object_id("_id")
+            .unwrap();
+        repos.push(id);
+    }
+    // Every repository gets an asset (a signal): vulnerabilities hang off it.
+    let mut assets = vec![];
+    for r in &repos {
+        let a = t
+            .app
+            .objects(ASSET)
+            .unwrap()
+            .find_one(doc! {"repo_id": r})
+            .await
+            .unwrap()
+            .unwrap();
+        assets.push(a.get_object_id("_id").unwrap());
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    let days = |n: i64| mongodb::bson::DateTime::from_millis(now - n * 86_400_000);
+    let secrets = t.app.objects(SECRET_SCAN_RESULT).unwrap();
+    let mut ids = vec![];
+    // (repo, severity, live, age in days)
+    for (repo, sev, live, age) in [
+        (repos[0], "medium", true, 10), // live: due like critical, 7 days: overdue
+        (repos[0], "medium", false, 10), // 90 days: due later
+        (repos[0], "high", false, 25),  // 30 days: due in 5
+        (repos[1], "high", false, 40),  // overdue, other repository
+    ] {
+        let id = secrets
+            .create(
+                doc! {"repo_id": repo, "file_path": format!("f{age}{live}.env"),
+                "secret_type": "aws-access-key", "secret_value": "y", "is_verified": live,
+                "severity": sev},
+            )
+            .await
+            .unwrap()
+            .get_object_id("_id")
+            .unwrap();
+        let d = secrets.find_one(doc! {"_id": id}).await.unwrap().unwrap();
+        assert!(
+            d.get_datetime("due_at").is_ok(),
+            "a new finding gets a due date: {d}"
+        );
+        secrets
+            .collection()
+            .update_one(doc! {"_id": id}, doc! {"$set": {"created_at": days(age)}})
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    let vulns = t.app.objects(VULNERABILITY).unwrap();
+    for (asset, sev, age, n) in [(assets[0], "critical", 10, 1), (assets[1], "high", 0, 2)] {
+        let id = vulns
+            .create(
+                doc! {"asset_id": asset, "source": "dependabot", "external_id": format!("x{n}"),
+                "title": "t", "severity": sev},
+            )
+            .await
+            .unwrap()
+            .get_object_id("_id")
+            .unwrap();
+        vulns
+            .collection()
+            .update_one(doc! {"_id": id}, doc! {"$set": {"created_at": days(age)}})
+            .await
+            .unwrap();
+    }
+    // The nightly task catches up with the changed dates.
+    let out = chitragupta::framework::tasks::worker::run_now(
+        &t.app,
+        "update_due_dates",
+        t.app
+            .tasks
+            .bind("update_due_dates", &[], &serde_json::Map::new())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["secrets"], 4, "{out}");
+    let d = secrets
+        .find_one(doc! {"_id": ids[0]})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        d.get_datetime("due_at").unwrap().timestamp_millis(),
+        days(10).timestamp_millis() + 7 * 86_400_000,
+        "a live secret is due like a critical one"
+    );
+
+    let (s, v) = t.json(get("/api/core/stats/", Some(&auth))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["secrets"]["overdue"], 2, "{v}");
+    assert_eq!(v["secrets"]["due_soon"], 1, "{v}");
+    assert_eq!(v["secrets"]["unassigned"], 4, "{v}");
+    assert_eq!(v["vulnerabilities"]["overdue"], 1, "{v}");
+    assert_eq!(v["sla_days"]["critical"], 7);
+
+    // One repository only.
+    let (s, v) = t
+        .json(get(
+            &format!("/api/core/stats/?repo={}", repos[0].to_hex()),
+            Some(&auth),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["secrets"]["open"], 3, "{v}");
+    assert_eq!(v["secrets"]["overdue"], 1, "{v}");
+    assert_eq!(v["vulnerabilities"]["open"], 1, "{v}");
+    assert_eq!(v["repositories"]["total"], 1, "{v}");
+    let (s, _) = t.json(get("/api/core/stats/?repo=nope", Some(&auth))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _, body) = t
+        .request(page(&format!(
+            "/admin/dashboard/?repo={}",
+            repos[0].to_hex()
+        )))
+        .await;
+    let html = unescape(&body);
+    assert_eq!(s, StatusCode::OK, "{html}");
+    assert!(html.contains("Security overview: acme/api"), "{html}");
+    assert!(
+        html.contains(&format!("repo={}&due_at__range=overdue", repos[0].to_hex())),
+        "{html}"
+    );
+    assert!(!html.contains("Open secrets by repository"));
+    let (_, _, body) = t
+        .request(page(&format!(
+            "/admin/core/repo/{}/change/",
+            repos[0].to_hex()
+        )))
+        .await;
+    assert!(unescape(&body).contains(&format!("/admin/dashboard/?repo={}", repos[0].to_hex())));
+    let (s, _, _) = t.request(page("/admin/dashboard/?repo=nope")).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // The overdue filter and its marker.
+    let (s, _, body) = t
+        .request(page("/admin/core/secretscanresult/?due_at__range=overdue"))
+        .await;
+    let html = unescape(&body);
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        html.contains("f10true.env") && html.contains("f40false.env"),
+        "{html}"
+    );
+    assert!(!html.contains("f25false.env"), "{html}");
+    assert!(html.contains(r#"<span class="state failure">overdue</span>"#));
+    assert!(html.contains("Due in 7 days") && html.contains("Overdue"));
+    let (_, _, body) = t
+        .request(page("/admin/core/secretscanresult/?due_at__range=next7"))
+        .await;
+    assert!(unescape(&body).contains("f25false.env"));
+
+    // Assigning, and the home page's "Assigned to you".
+    let (s, _, _) = t
+        .request(admin_post(
+            "/admin/core/secretscanresult/",
+            &cookie,
+            format!(
+                "csrfmiddlewaretoken={csrf}&action=assign_to_me&_selected_action={}&_selected_action={}",
+                ids[0].to_hex(),
+                ids[1].to_hex()
+            ),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let d = secrets
+        .find_one(doc! {"_id": ids[0]})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d.get_object_id("assignee_id").unwrap(), root.id);
+    let (_, _, body) = t.request(page("/admin/")).await;
+    let html = unescape(&body);
+    assert!(html.contains("Assigned to you"), "{html}");
+    assert!(html.contains("2 open secret scan results"), "{html}");
+    assert!(html.contains("1 overdue"), "{html}");
+    let (_, v) = t
+        .json(get(
+            "/api/core/secret-scan-results/?assignee__username=root",
+            Some(&auth),
+        ))
+        .await;
+    assert_eq!(v["count"], 2, "{v}");
+
+    // Closing a finding clears its deadline at once.
+    let (s, _, _) = t
+        .request(admin_post(
+            "/admin/core/secretscanresult/",
+            &cookie,
+            format!(
+                "csrfmiddlewaretoken={csrf}&action=mark_rotated&_selected_action={}",
+                ids[0].to_hex()
+            ),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let d = secrets
+        .find_one(doc! {"_id": ids[0]})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d.get("due_at"), Some(&mongodb::bson::Bson::Null), "{d}");
+    let (_, _, body) = t.request(page("/admin/")).await;
+    assert!(
+        !unescape(&body).contains("overdue</a>"),
+        "nothing overdue is left"
+    );
+    let (s, _, _) = t
+        .request(admin_post(
+            "/admin/core/secretscanresult/",
+            &cookie,
+            format!(
+                "csrfmiddlewaretoken={csrf}&action=unassign&_selected_action={}",
+                ids[1].to_hex()
+            ),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let d = secrets
+        .find_one(doc! {"_id": ids[1]})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d.get("assignee_id"), Some(&mongodb::bson::Bson::Null));
+
+    // Several values of a filter at once.
+    vulns
+        .update_where(doc! {"asset_id": assets[1]}, doc! {"state": "in_progress"})
+        .await
+        .unwrap();
+    let (s, _, body) = t
+        .request(page(
+            "/admin/core/vulnerability/?state__in=open,in_progress",
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(unescape(&body).contains("2 vulnerabilities"));
+    t.finish().await;
+}
+
+#[tokio::test]
+async fn repeated_failed_logins_lock_the_username() {
+    let t = TestApp::with("lockout", |s| s.login_max_failures = 3, |_| {}).await;
+    t.user("admin", password(), true).await;
+    t.user("other", password(), true).await;
+    let wrong = &password()[1..];
+    for _ in 0..3 {
+        let (s, _) = t
+            .json(get("/api/core/repos/", Some(&basic("admin", wrong))))
+            .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+    let (s, _) = t
+        .json(get("/api/core/repos/", Some(&basic("admin", password()))))
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::UNAUTHORIZED,
+        "locked: even the right password"
+    );
+    let (s, _) = t
+        .json(get("/api/core/repos/", Some(&basic("other", password()))))
+        .await;
+    assert_eq!(s, StatusCode::OK, "other users are not affected");
+
+    let (_, h, _) = t.request(get("/admin/login/", None)).await;
+    let csrf = cookies(&h)
+        .into_iter()
+        .find(|(k, _)| k == "csrftoken")
+        .unwrap()
+        .1;
+    let (s, _, body) = t
+        .request(
+            Request::post("/admin/login/")
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "http://localhost")
+                .header(header::COOKIE, format!("csrftoken={csrf}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrfmiddlewaretoken={csrf}&username=admin&password={}",
+                    password()
+                )))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&body).contains("Too many failed attempts"));
+
+    // Unknown usernames are counted the same way (no account probing), and
+    // a success resets the count.
+    for _ in 0..2 {
+        t.json(get("/api/core/repos/", Some(&basic("other", wrong))))
+            .await;
+    }
+    let (s, _) = t
+        .json(get("/api/core/repos/", Some(&basic("other", password()))))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    for _ in 0..2 {
+        t.json(get("/api/core/repos/", Some(&basic("other", wrong))))
+            .await;
+    }
+    let (s, _) = t
+        .json(get("/api/core/repos/", Some(&basic("other", password()))))
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "the count started again after the success"
+    );
+    t.finish().await;
+}

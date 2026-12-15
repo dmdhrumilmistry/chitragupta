@@ -78,7 +78,7 @@ fn icon(a: &Alert) -> &'static str {
 }
 
 /// Slack `mrkdwn` escaping.
-fn esc(s: &str) -> String {
+pub fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -194,20 +194,31 @@ pub async fn notify(app: &App, alerts: Vec<Alert>) -> usize {
 
 /// Send `alerts` to every configured channel.
 pub async fn deliver(s: &AlertSettings, alerts: &[Alert]) -> Result<()> {
+    send(
+        s,
+        &slack_message(alerts),
+        json!({
+            "event": "chitragupta.findings",
+            "sent_at": chrono::Utc::now().to_rfc3339(),
+            "items": alerts,
+        }),
+    )
+    .await
+}
+
+/// Post `slack` to the Slack webhook and `webhook` (signed) to the JSON
+/// webhook, whichever are configured.
+pub async fn send(s: &AlertSettings, slack: &Value, webhook: Value) -> Result<()> {
     let http = client()?;
     let mut errors = Vec::new();
     if let Some(url) = &s.slack_webhook_url {
-        let body = serde_json::to_vec(&slack_message(alerts))?;
+        let body = serde_json::to_vec(slack)?;
         if let Err(e) = post(&http, url, body, None).await {
             errors.push(format!("Slack: {e}"));
         }
     }
     if let Some(url) = &s.webhook_url {
-        let body = serde_json::to_vec(&json!({
-            "event": "chitragupta.findings",
-            "sent_at": chrono::Utc::now().to_rfc3339(),
-            "items": alerts,
-        }))?;
+        let body = serde_json::to_vec(&webhook)?;
         let sig = s.webhook_secret.as_deref().map(|k| signature(k, &body));
         if let Err(e) = post(&http, url, body, sig).await {
             errors.push(format!("webhook: {e}"));

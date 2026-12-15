@@ -41,7 +41,21 @@ and a task scheduler, on MongoDB and Redis.
 - **Alerts**: new findings at or above `ALERT_MIN_SEVERITY` go to a Slack
   incoming webhook and/or a JSON webhook signed with HMAC-SHA256
   (`X-Chitragupta-Signature: sha256=<hex>`). Secret values are never sent,
-  only a redacted form.
+  only a redacted form. Every Monday a digest goes to the same channels:
+  open, live, new, rotated and overdue findings, the mean time to rotate,
+  stale repositories and the repositories with the most open secrets
+  (`send_digest`; the webhook event is `chitragupta.digest`). With
+  `SITE_URL` set it links to the security overview.
+- **Deadlines and owners**: every open finding is due a number of days after
+  it was found, by severity (`SLA_DAYS`, default critical 7, high 30, medium
+  90, low 180; a live secret counts as critical). Due dates are kept up to
+  date on every change and every night, and are cleared when a finding is
+  closed. Findings can be assigned to a user ("Assign selected to me",
+  "Unassign", or the form); lists filter by assignee and by due date
+  (overdue, due in 7 or 30 days, later), and overdue dates are marked. The
+  admin home shows each user the open findings assigned to them and how
+  many are overdue; the overview counts overdue, soon due and unassigned
+  findings.
 - **Repository risk**: every repository carries its counts of live and open
   secrets and of open and critical/high vulnerabilities, so the repository
   list sorts by risk or by last scan. The counts are refreshed after every
@@ -57,7 +71,9 @@ and a task scheduler, on MongoDB and Redis.
   mean days from finding to rotation, how long open secrets have been open
   (under a week, 1 to 4 weeks, 1 to 3 months, over 3 months) and the live
   secrets open longest. Every number links to the list it counts, and a
-  finding links to its line on GitHub.
+  finding links to its line on GitHub. `?repo=<id>` narrows the overview
+  (and the JSON) to one repository; each repository's page links to its
+  own, as do the repository names in the overview.
 - **Users and permissions**: each user has a permissions page
   (`/admin/auth/user/<id>/permissions/`) with a grid of view, add, change and
   delete permissions per model, "everything in app" (`core.*`), the right to
@@ -87,7 +103,9 @@ and a task scheduler, on MongoDB and Redis.
   fold above the list, and list rows become labelled cards on phones). Admin
   pages are served with a strict Content Security Policy (no inline
   scripts), `X-Frame-Options: DENY`, `nosniff` and a same-origin referrer
-  policy.
+  policy. After `LOGIN_MAX_FAILURES` failed logins (admin form or API
+  Basic auth) a username is locked for `LOGIN_LOCKOUT_SECONDS`, whether or
+  not it exists, so the lock does not reveal which accounts do.
 - **REST API** at `/api/core/`: list, create, retrieve, update and delete for
   every model, with filters, search, ordering, pagination, cached lists and
   an OpenAPI schema at `/api/core/schema.json`.
@@ -176,6 +194,8 @@ number of workers can share one Redis queue.
 | `verify_secrets` | `ids`, `concurrency=10` | |
 | `reverify_open_secrets` | `limit=5000`, `concurrency=10` | 03:00 daily |
 | `refresh_repo_stats` | | 04:00 daily |
+| `update_due_dates` | | 04:30 daily |
+| `send_digest` | `days=7` | 08:00 Mondays |
 
 Change or disable a schedule entry with `SCHEDULE_<ENTRY>=<cron>|off`, for
 example `SCHEDULE_SYNC_DEPENDABOT_ALERTS=off`.
@@ -227,6 +247,9 @@ all. The main ones:
 | `ALERT_SLACK_WEBHOOK_URL`, `ALERT_WEBHOOK_URL`, `ALERT_WEBHOOK_SECRET` | | Where new findings are announced |
 | `ALERT_MIN_SEVERITY` | `high` | `info`, `low`, `medium`, `high` or `critical` |
 | `ALERT_SECRETS` | `live` | Which new secrets to announce: `live`, `all` or `off` |
+| `SITE_URL` | | Public address, for links in the digest |
+| `SLA_DAYS` | `critical=7,high=30,medium=90,low=180` | Days to fix an open finding, by severity; `off` for no deadlines |
+| `LOGIN_MAX_FAILURES`, `LOGIN_LOCKOUT_SECONDS` | `5`, `900` | Failed logins (admin or API Basic) before a username is locked, and for how long; `0` turns it off |
 | `WORKER_CONCURRENCY`, `TASK_TIME_LIMIT` | `4`, `1800` | |
 
 The GitHub App needs read access to *Metadata*, *Contents*, *Members*

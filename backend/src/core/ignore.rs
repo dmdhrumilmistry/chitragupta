@@ -196,6 +196,7 @@ pub async fn close(app: &App, rule: &Rule, ids: &[ObjectId]) -> Result<u64> {
             },
         )
         .await?;
+    super::sla::apply_quietly(app, SECRET_SCAN_RESULT, doc! {"_id": {"$in": ids}}).await;
     let rules = app.objects(IGNORE_RULE)?;
     rules
         .collection()
