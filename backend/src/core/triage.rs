@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::alerts::{self, Alert, Kind};
 use super::models::{REPO, REPO_OWNER, SECRET_SCAN_RESULT, VULNERABILITY};
-use super::{repo_stats, services};
+use super::{repo_stats, services, sla};
 use crate::framework::App;
 use crate::framework::orm::meta::{ActionRequest, AdminAction};
 use crate::framework::orm::value::now;
@@ -219,6 +219,50 @@ async fn stored_secret_alert(app: &App, d: &Document) -> Alert {
     }
 }
 
+/// Assign the selected findings of `model` to whoever runs the action
+/// (`mine`), or to nobody.
+async fn assign(r: &ActionRequest, model: &str, mine: bool, what: (&str, &str)) -> Result<String> {
+    let assignee = if mine {
+        let user = <crate::framework::auth::User as crate::framework::orm::Model>::objects(&r.app)
+            .find_one(doc! {"username": &r.username})
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("unknown user {}", r.username))?;
+        Bson::ObjectId(user.id)
+    } else {
+        Bson::Null
+    };
+    let n = r
+        .app
+        .objects(model)?
+        .update_where(
+            doc! {"_id": {"$in": r.ids.clone()}},
+            doc! {"assignee_id": assignee},
+        )
+        .await?;
+    Ok(format!(
+        "{} {}.",
+        plural(n, what.0, what.1),
+        if mine {
+            "assigned to you"
+        } else {
+            "unassigned"
+        }
+    ))
+}
+
+fn assign_actions(model: &'static str, what: (&'static str, &'static str)) -> Vec<AdminAction> {
+    vec![
+        AdminAction::new(
+            "assign_to_me",
+            "Assign selected to me",
+            move |r| async move { assign(&r, model, true, what).await },
+        ),
+        AdminAction::new("unassign", "Unassign selected", move |r| async move {
+            assign(&r, model, false, what).await
+        }),
+    ]
+}
+
 fn plural(n: u64, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -232,6 +276,12 @@ async fn set_secrets(r: &ActionRequest, set: Document, done: &str) -> Result<Str
         .objects(SECRET_SCAN_RESULT)?
         .update_where(doc! {"_id": {"$in": r.ids.clone()}}, set)
         .await?;
+    sla::apply_quietly(
+        &r.app,
+        SECRET_SCAN_RESULT,
+        doc! {"_id": {"$in": r.ids.clone()}},
+    )
+    .await;
     let repos = repo_stats::repos_of(&r.app, SECRET_SCAN_RESULT, &r.ids).await;
     repo_stats::refresh_quietly(&r.app, repos).await;
     Ok(format!(
@@ -288,6 +338,12 @@ pub fn secret_actions() -> Vec<AdminAction> {
             ))
         }),
     ]
+    .into_iter()
+    .chain(assign_actions(
+        SECRET_SCAN_RESULT,
+        ("secret was", "secrets were"),
+    ))
+    .collect()
 }
 
 fn vuln_state(name: &'static str, label: &'static str, state: &'static str) -> AdminAction {
@@ -300,6 +356,7 @@ fn vuln_state(name: &'static str, label: &'static str, state: &'static str) -> A
                 doc! {"state": state, "triaged_by": &r.username, "triaged_at": now()},
             )
             .await?;
+        sla::apply_quietly(&r.app, VULNERABILITY, doc! {"_id": {"$in": r.ids.clone()}}).await;
         let repos = repo_stats::repos_of(&r.app, VULNERABILITY, &r.ids).await;
         repo_stats::refresh_quietly(&r.app, repos).await;
         Ok(format!(
@@ -330,4 +387,10 @@ pub fn vulnerability_actions() -> Vec<AdminAction> {
         ),
         vuln_state("reopen", "Reopen selected", "open"),
     ]
+    .into_iter()
+    .chain(assign_actions(
+        VULNERABILITY,
+        ("vulnerability was", "vulnerabilities were"),
+    ))
+    .collect()
 }

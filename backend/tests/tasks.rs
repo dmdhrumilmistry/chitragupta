@@ -1037,3 +1037,60 @@ async fn ignore_rules_close_new_findings_without_alerting() {
     assert_eq!(rule.get_i64("matched").unwrap(), 1);
     t.finish().await;
 }
+
+#[tokio::test]
+async fn weekly_digest_goes_to_the_alert_channels() {
+    let none = TestApp::new("digestoff").await;
+    let out = run(&none, "send_digest", json!({})).await;
+    assert_eq!(out["sent"], false, "{out}");
+    none.finish().await;
+
+    let hooks = MockServer::start().await;
+    for p in ["/slack", "/hook"] {
+        Mock::given(method("POST"))
+            .and(path(p))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&hooks)
+            .await;
+    }
+    let uri = hooks.uri();
+    let t = TestApp::with(
+        "digest",
+        |s| {
+            s.alerts.slack_webhook_url = Some(format!("{uri}/slack"));
+            s.alerts.webhook_url = Some(format!("{uri}/hook"));
+            s.alerts.webhook_secret = Some("shh".into());
+            s.alerts.site_url = Some("https://cg.example.com".into());
+        },
+        |_| {},
+    )
+    .await;
+    let secret = sample_github_token();
+    t.app
+        .objects(SECRET_SCAN_RESULT)
+        .unwrap()
+        .create(
+            doc! {"file_path": "a.env", "secret_type": "github-pat", "secret_value": &secret,
+            "is_verified": true, "severity": "high"},
+        )
+        .await
+        .unwrap();
+    let out = run(&t, "send_digest", json!({"days": 7})).await;
+    assert_eq!(out["sent"], true, "{out}");
+    assert_eq!(out["summary"]["secrets"]["open"], 1);
+    assert_eq!(out["summary"]["secrets"]["live"], 1);
+    for req in hooks.received_requests().await.unwrap() {
+        let body = String::from_utf8_lossy(&req.body);
+        assert!(!body.contains(&secret), "a secret leaked into the digest");
+        if req.url.path() == "/hook" {
+            let sig = req.headers["x-chitragupta-signature"].to_str().unwrap();
+            assert_eq!(sig, chitragupta::core::alerts::signature("shh", &req.body));
+            assert!(body.contains("chitragupta.digest"));
+        } else {
+            assert!(body.contains("1 open (1 live)"), "{body}");
+            assert!(body.contains("https://cg.example.com/admin/dashboard/"));
+        }
+    }
+    t.finish().await;
+}

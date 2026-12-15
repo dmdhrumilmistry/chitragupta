@@ -285,6 +285,14 @@ section.panel details summary { color: var(--accent); font-size: 13px; }
 .big-figure { font-family: var(--serif); font-size: 34px; line-height: 1.05; }
 .figure-row { display: flex; flex-wrap: wrap; gap: .5rem 2rem; margin-bottom: .8rem; }
 .figure-row .label { color: var(--muted); font-size: 13px; }
+table.deadlines { width: 100%; border-collapse: collapse; margin-bottom: .4rem; font-variant-numeric: tabular-nums; }
+table.deadlines th, table.deadlines td { padding: .35rem .5rem .35rem 0; text-align: left; border-bottom: 1px solid var(--border); }
+table.deadlines thead th { color: var(--muted); font-size: 13px; font-weight: 500; }
+table.deadlines td { text-align: right; width: 28%; }
+.due .state { display: block; width: max-content; margin-top: 3px; }
+table.deadlines thead th:not(:first-child) { text-align: right; }
+table.deadlines tbody th { font-weight: 400; }
+table.deadlines tr.late td a { color: var(--danger); font-weight: 600; }
 ol.oldest { margin: 0; padding: 0; list-style: none; }
 ol.oldest li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .2rem 1rem; padding: .5rem 0; border-top: 1px solid var(--border); }
 ol.oldest li:first-child { border-top: 0; }
@@ -314,6 +322,10 @@ table.perm-grid input:disabled { opacity: .35; }
 
 /* Tablets and phones: the sidebar becomes a drawer, filters fold above the list. */
 @media (max-width: 1023px) {
+  /* Your own work first: the side column's cards join the page's column. */
+  .home > aside { display: contents; }
+  .home > aside > .mywork-card { order: -1; }
+  .home > aside > .card { margin-top: 0; }
   .menu-btn { display: inline-grid; }
   .shell { grid-template-columns: minmax(0, 1fr); }
   .sidebar { position: fixed; z-index: 50; top: 0; left: 0; height: 100%; width: min(300px, 86vw); padding-top: 20px;
@@ -356,6 +368,7 @@ table.perm-grid input:disabled { opacity: .35; }
   table.stack td:empty, table.stack td.blank { display: none; }
   table.stack td[colspan] { display: block; }
   table.stack td.date { white-space: normal; }
+  table.stack td .due { min-width: 0; white-space: normal; }
   .table-scroll:has(table.stack) { overflow: visible; }
 }
 @media (max-width: 420px) {

@@ -22,6 +22,16 @@
     </div>
   </div>
   <aside>
+    {% if my_work %}
+    <section class="card mywork-card">
+      <h2>Assigned to you</h2>
+      <ul class="tasklist mywork">
+      {% for w in my_work %}
+        <li><a href="{{ w.url }}">{{ w.count }} open {{ w.name|lower }}</a>{% if w.overdue %} <a href="{{ w.overdue_url }}" class="state failure">{{ w.overdue }} overdue</a>{% endif %}</li>
+      {% endfor %}
+      </ul>
+    </section>
+    {% endif %}
     {% if admin_links %}
     <section class="card">
       <h2>Reports</h2>

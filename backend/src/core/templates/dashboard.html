@@ -3,7 +3,7 @@
 <table class="bars">
   {% for i in items %}
   <tr>
-    <th scope="row">{% if base_url and i.name != "unknown" %}<a href="{{ base_url }}{{ param }}={{ i.name|urlencode }}">{{ i.name }}</a>{% elif i.id %}<a href="/admin/core/repo/{{ i.id }}/change/">{{ i.name }}</a>{% else %}{{ i.name }}{% endif %}</th>
+    <th scope="row">{% if base_url and i.name != "unknown" %}<a href="{{ base_url }}{{ param }}={{ i.name|urlencode }}">{{ i.name }}</a>{% elif i.id %}<a href="/admin/dashboard/?repo={{ i.id }}" title="Security overview of {{ i.name }}">{{ i.name }}</a>{% else %}{{ i.name }}{% endif %}</th>
     <td class="bar">{% if i.count %}<span style="width: {{ i.pct }}%" title="{{ i.name }}: {{ i.count }}"></span>{% endif %}</td>
     <td class="num">{{ i.count }}{% if extra and i[extra] %} <span class="flag">{{ i[extra] }} {{ extra_label }}</span>{% endif %}</td>
   </tr>
@@ -22,28 +22,28 @@
 <table class="bars">{% for d in days if d.count %}<tr><th scope="row">{{ d.date }}</th><td class="num">{{ d.count }}</td></tr>{% else %}<tr><td class="empty">None.</td></tr>{% endfor %}</table>
 </details>
 {% endmacro %}
-{% block tools %}<span class="label">Period</span><span class="periods">{% for p in periods %}<a href="{{ p.url }}" class="{{ 'selected' if p.selected }}"{% if p.selected %} aria-current="true"{% endif %}>{{ p.days }} days</a>{% endfor %}</span>{% endblock %}
+{% block tools %}{% if scope.id %}<a href="/admin/core/repo/{{ scope.id }}/change/">Repository page</a><a href="/admin/dashboard/?days={{ trend.days }}">All repositories</a>{% endif %}<span class="label">Period</span><span class="periods">{% for p in periods %}<a href="{{ p.url }}" class="{{ 'selected' if p.selected }}"{% if p.selected %} aria-current="true"{% endif %}>{{ p.days }} days</a>{% endfor %}</span>{% endblock %}
 {% block content %}
 <div class="tiles">
-  <a class="tile" href="/admin/core/repo/">
-    <span class="label">Repositories scanned</span>
+  <a class="tile" href="{% if scope.id %}/admin/core/repo/{{ scope.id }}/change/{% else %}/admin/core/repo/{% endif %}">
+    <span class="label">{% if scope.id %}Scanned{% else %}Repositories scanned{% endif %}</span>
     <span class="value">{{ repositories.scanned }}<small> / {{ repositories.total }}</small></span>
     <span class="note">{{ repositories.never_scanned }} never scanned · {{ repositories.stale }} not in 7 days</span>
   </a>
-  <a class="tile" href="/admin/core/secretscanresult/?is_rotated=false&amp;is_false_positive=false">
+  <a class="tile" href="/admin/core/secretscanresult/?{{ scope.secrets }}is_rotated=false&amp;is_false_positive=false">
     <span class="label">Open secrets</span>
     <span class="value">{{ secrets.open }}</span>
-    <span class="note">{{ secrets.new_in_period }} new, {{ secrets.rotated_in_period }} rotated in {{ trend.days }} days</span>
+    <span class="note">{{ secrets.new_in_period }} new, {{ secrets.rotated_in_period }} rotated in {{ trend.days }} days{% if secrets.overdue %} · <span class="status critical">{{ secrets.overdue }} overdue</span>{% endif %}</span>
   </a>
-  <a class="tile{% if secrets.live %} alarm{% endif %}" href="/admin/core/secretscanresult/?is_verified=true&amp;is_rotated=false&amp;is_false_positive=false">
+  <a class="tile{% if secrets.live %} alarm{% endif %}" href="/admin/core/secretscanresult/?{{ scope.secrets }}is_verified=true&amp;is_rotated=false&amp;is_false_positive=false">
     <span class="label">Live secrets</span>
     <span class="value">{{ secrets.live }}</span>
     <span class="note">{% if secrets.live %}<span class="status critical">Needs rotation</span>{% else %}<span class="status good">None confirmed live</span>{% endif %}</span>
   </a>
-  <a class="tile" href="/admin/core/vulnerability/?state=open">
+  <a class="tile" href="/admin/core/vulnerability/?{{ scope.vulns }}state=open">
     <span class="label">Open vulnerabilities</span>
     <span class="value">{{ vulnerabilities.open }}</span>
-    <span class="note">{% for s in vulnerabilities.open_by_severity if s.name in ["critical", "high"] %}{{ s.count }} {{ s.name }}{% if not loop.last %} · {% endif %}{% else %}No critical or high{% endfor %}</span>
+    <span class="note">{% for s in vulnerabilities.open_by_severity if s.name in ["critical", "high"] %}{{ s.count }} {{ s.name }}{% if not loop.last %} · {% endif %}{% else %}No critical or high{% endfor %}{% if vulnerabilities.overdue %} · <span class="status critical">{{ vulnerabilities.overdue }} overdue</span>{% endif %}</span>
   </a>
 </div>
 
@@ -54,11 +54,27 @@
       <div><div class="big-figure">{% if secrets.mean_days_to_rotate is not none %}{{ secrets.mean_days_to_rotate }}<small class="small"> days</small>{% else %}—{% endif %}</div><div class="label">mean time to rotate, last {{ trend.days }} days</div></div>
       <div><div class="big-figure">{{ secrets.rotated_in_period }}</div><div class="label">rotated in {{ trend.days }} days</div></div>
     </div>
+    <h3>Deadlines</h3>
+    <table class="deadlines">
+      <thead><tr><td></td><th scope="col">Secrets</th><th scope="col">Vulnerabilities</th></tr></thead>
+      <tbody>
+        <tr class="{{ 'late' if secrets.overdue or vulnerabilities.overdue }}"><th scope="row">Overdue</th>
+          <td><a href="/admin/core/secretscanresult/?{{ scope.secrets }}due_at__range=overdue">{{ secrets.overdue }}</a></td>
+          <td><a href="/admin/core/vulnerability/?{{ scope.vulns }}due_at__range=overdue">{{ vulnerabilities.overdue }}</a></td></tr>
+        <tr><th scope="row">Due in 7 days</th>
+          <td><a href="/admin/core/secretscanresult/?{{ scope.secrets }}due_at__range=next7">{{ secrets.due_soon }}</a></td>
+          <td><a href="/admin/core/vulnerability/?{{ scope.vulns }}due_at__range=next7">{{ vulnerabilities.due_soon }}</a></td></tr>
+        <tr><th scope="row">Open, unassigned</th>
+          <td><a href="/admin/core/secretscanresult/?{{ scope.secrets }}is_rotated=false&amp;is_false_positive=false&amp;assignee__isnull=True">{{ secrets.unassigned }}</a></td>
+          <td><a href="/admin/core/vulnerability/?{{ scope.vulns }}state=open&amp;assignee__isnull=True">{{ vulnerabilities.unassigned }}</a></td></tr>
+      </tbody>
+    </table>
+    <p class="small muted">{% if sla_list %}Fix within: {% for x in sla_list %}{{ x.severity }} {{ x.days }} day{{ x.days|pluralize }}{% if not loop.last %} · {% endif %}{% endfor %}. Live secrets count as critical.{% else %}No deadlines are set (SLA_DAYS).{% endif %}</p>
     <h3>How long open secrets have been open</h3>
     <table class="bars">
       {% for a in secrets.age %}
       <tr>
-        <th scope="row">{% if a.range %}<a href="/admin/core/secretscanresult/?is_rotated=false&amp;is_false_positive=false&amp;created_at__range={{ a.range }}">{{ a.name }}</a>{% else %}{{ a.name }}{% endif %}</th>
+        <th scope="row">{% if a.range %}<a href="/admin/core/secretscanresult/?{{ scope.secrets }}is_rotated=false&amp;is_false_positive=false&amp;created_at__range={{ a.range }}">{{ a.name }}</a>{% else %}{{ a.name }}{% endif %}</th>
         <td class="bar">{% if a.count %}<span style="width: {{ a.pct }}%" title="{{ a.name }}: {{ a.count }}"></span>{% endif %}</td>
         <td class="num">{{ a.count }}</td>
       </tr>
@@ -78,22 +94,26 @@
       {% endfor %}
     </ol>
   </section>
+  {% if not scope.id %}
   <section class="module panel">
     <h2>Open secrets by repository</h2>
     {{ bars(secrets.top_repositories, extra="live", extra_label="live") }}
   </section>
+  {% endif %}
   <section class="module panel">
     <h2>Open secrets by detector</h2>
-    {{ bars(secrets.top_detectors, "/admin/core/secretscanresult/?is_rotated=false&is_false_positive=false&", "secret_type") }}
+    {{ bars(secrets.top_detectors, "/admin/core/secretscanresult/?" ~ scope.secrets ~ "is_rotated=false&is_false_positive=false&", "secret_type") }}
   </section>
   <section class="module panel">
     <h2>Open vulnerabilities by severity</h2>
-    {{ bars(vulnerabilities.open_by_severity, "/admin/core/vulnerability/?state=open&", "severity") }}
+    {{ bars(vulnerabilities.open_by_severity, "/admin/core/vulnerability/?" ~ scope.vulns ~ "state=open&", "severity") }}
   </section>
+  {% if not scope.id %}
   <section class="module panel">
     <h2>Open vulnerabilities by repository</h2>
     {{ bars(vulnerabilities.top_repositories, extra="severe", extra_label="critical/high") }}
   </section>
+  {% endif %}
   <section class="module panel">
     <h2>Recent scans</h2>
     <table class="bars">
@@ -112,5 +132,5 @@
     {{ columns(trend.vulnerabilities, "vulnerabilities", trend.vulnerabilities_max) }}
   </section>
 </div>
-<p class="small">Generated {{ generated_label }} · <a href="/api/core/stats/">JSON</a> · Exports: <a href="/api/core/secret-scan-results/export/?format=csv">secrets (CSV)</a>, <a href="/api/core/vulnerabilities/export/?format=csv">vulnerabilities (CSV)</a></p>
+<p class="small">Generated {{ generated_label }} · <a href="/api/core/stats/?days={{ trend.days }}{{ scope.api }}">JSON</a> · Exports: <a href="/api/core/secret-scan-results/export/?format=csv">secrets (CSV)</a>, <a href="/api/core/vulnerabilities/export/?format=csv">vulnerabilities (CSV)</a></p>
 {% endblock %}

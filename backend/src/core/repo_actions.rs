@@ -104,6 +104,10 @@ pub fn repo_links(d: &Document) -> Vec<(String, String)> {
     let id = id.to_hex();
     let mut links = vec![
         (
+            "Security overview".to_string(),
+            format!("{}?repo={id}", super::dashboard::URL),
+        ),
+        (
             format!("Open secrets ({})", int(d, "open_secrets")),
             format!(
                 "/admin/core/secretscanresult/?repo={id}&is_rotated=false&is_false_positive=false"

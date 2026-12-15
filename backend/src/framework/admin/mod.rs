@@ -23,7 +23,7 @@ use super::app::App;
 use super::audit;
 use super::auth::{self, Identity, User, hashers, session};
 use super::export;
-use super::orm::meta::{ActionRequest, FieldKind, ModelMeta};
+use super::orm::meta::{ActionRequest, Field, FieldKind, ModelMeta};
 use super::orm::value::display_value;
 use super::orm::{FindOptions, Objects, OrmError, query};
 
@@ -614,14 +614,17 @@ async fn login(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Respo
         Some(u) if u.is_staff => u,
         _ => {
             tracing::warn!(username, "admin login failed");
+            let locked = auth::is_locked(&app, &username).await;
             return login_page(
                 &app,
                 &headers,
                 next,
                 &username,
-                Some(
-                    "Please enter the correct username and password for a staff account. Note that both fields may be case-sensitive.",
-                ),
+                Some(if locked {
+                    "Too many failed attempts. This account is locked for a while; try again later."
+                } else {
+                    "Please enter the correct username and password for a staff account. Note that both fields may be case-sensitive."
+                }),
             );
         }
     };
@@ -704,6 +707,7 @@ async fn index(State(app): State<App>, headers: HeaderMap) -> AdminResult {
         .into_iter()
         .map(|(name, models)| json!({"name": app_name(name), "models": models}))
         .collect();
+    let my_work = my_work(&app, &ctx).await;
     let (recent, _) = app.queue.recent(0, 8).await.unwrap_or_default();
     let pending = app.queue.pending().await.unwrap_or(0);
     let actions: Vec<Value> = audit::recent(&app, &visible, None, 10)
@@ -715,9 +719,62 @@ async fn index(State(app): State<App>, headers: HeaderMap) -> AdminResult {
         .render(
             "index.html",
             json!({"title": "Site administration", "heading": "Site administration", "apps": apps,
-                   "recent_tasks": recent, "recent_actions": actions, "queue": {"pending": pending, "memory": app.queue.is_memory()}}),
+                   "recent_tasks": recent, "recent_actions": actions, "my_work": my_work, "queue": {"pending": pending, "memory": app.queue.is_memory()}}),
         )
         .await)
+}
+
+/// Per model with an `assignee` user field: the open objects assigned to
+/// the user, and how many of them are past their deadline.
+async fn my_work(app: &App, ctx: &Ctx) -> Vec<Value> {
+    let mut out = Vec::new();
+    let uid = ctx.user.id.to_hex();
+    for m in app
+        .registry
+        .all()
+        .filter(|m| !m.admin.hidden && ctx.can_view(m))
+    {
+        let assigned = m.fields.iter().any(|f| {
+            f.name == "assignee"
+                && matches!(f.kind, FieldKind::ForeignKey { to, .. } if to == super::auth::USER)
+        });
+        if !assigned {
+            continue;
+        }
+        let mut params: Vec<(String, String)> =
+            url::form_urlencoded::parse(m.admin.open_query.as_bytes())
+                .into_owned()
+                .collect();
+        params.push(("assignee".into(), uid.clone()));
+        let Ok(filter) = changelist_filter(app, m, &params).await else {
+            continue;
+        };
+        let objects = Objects::new(app.clone(), m.clone());
+        let count = objects.count(filter.clone()).await.unwrap_or(0);
+        let deadline = m.fields.iter().find(|f| f.deadline);
+        let overdue = match deadline {
+            Some(f) => objects
+                .count(query::and(vec![
+                    filter,
+                    doc! {f.column: {"$lt": mongodb::bson::DateTime::now()}},
+                ]))
+                .await
+                .unwrap_or(0),
+            None => 0,
+        };
+        let list = format!("/admin/{}/{}/", m.app_label, m.model_name);
+        let base = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(params.iter())
+            .finish();
+        out.push(json!({
+            "name": capitalize(&m.verbose_name_plural),
+            "count": count,
+            "url": format!("{list}?{base}"),
+            "overdue": overdue,
+            "overdue_url": deadline.map(|f| format!("{list}?{base}&{}__range=overdue", f.name)),
+        }));
+    }
+    out
 }
 
 /// Only http(s) URLs become links (never `javascript:` and the like).
@@ -894,6 +951,22 @@ const DATE_PRESETS: &[(&str, &str)] = &[
     ("older90", "Over 90 days ago"),
 ];
 
+/// The filters of a deadline field (`Field::deadline`).
+const DEADLINE_PRESETS: &[(&str, &str)] = &[
+    ("overdue", "Overdue"),
+    ("next7", "Due in 7 days"),
+    ("next30", "Due in 30 days"),
+    ("later", "Due later"),
+];
+
+fn presets(f: &Field) -> &'static [(&'static str, &'static str)] {
+    if f.deadline {
+        DEADLINE_PRESETS
+    } else {
+        DATE_PRESETS
+    }
+}
+
 fn date_range(
     key: &str,
 ) -> Option<(
@@ -914,6 +987,14 @@ fn date_range(
             Utc.with_ymd_and_hms(1970, 1, 1, 0, 0, 0).single()?,
             Some(today - Duration::days(90)),
         ),
+        // Deadlines: exact to the moment, not day-aligned.
+        "overdue" => (
+            Utc.with_ymd_and_hms(1970, 1, 1, 0, 0, 0).single()?,
+            Some(now),
+        ),
+        "next7" => (now, Some(now + Duration::days(7))),
+        "next30" => (now, Some(now + Duration::days(30))),
+        "later" => (now + Duration::days(30), None),
         "month" => (
             Utc.with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
                 .single()?,
@@ -937,6 +1018,8 @@ async fn changelist_filter(
         for (k, v) in params {
             if k == path {
                 parts.push(query::exact_filter(app, meta, path, v).await?);
+            } else if k == &format!("{path}__in") {
+                parts.push(query::in_filter(app, meta, path, v).await?);
             } else if k == &format!("{path}__isnull") {
                 parts
                     .push(query::isnull_filter(app, meta, path, v == "True" || v == "true").await?);
@@ -1055,7 +1138,7 @@ async fn sidebar(app: &App, meta: &Arc<ModelMeta>, params: &[(String, String)]) 
             }
             (Some(b), FieldKind::DateTime) => {
                 let mut m = HashMap::new();
-                for k in DATE_PRESETS.iter().map(|(k, _)| *k) {
+                for k in presets(&f).iter().map(|(k, _)| *k) {
                     if let Some((since, until)) = date_range(k) {
                         let mut cond = doc! {"$gte": mongodb::bson::DateTime::from_chrono(since)};
                         if let Some(u) = until {
@@ -1130,7 +1213,7 @@ async fn sidebar(app: &App, meta: &Arc<ModelMeta>, params: &[(String, String)]) 
                 );
             }
             FieldKind::DateTime => {
-                for (k, l) in DATE_PRESETS {
+                for (k, l) in presets(&f) {
                     opt(l.to_string(), &range_key, k, range == Some(*k), c(k));
                 }
                 if f.null {
@@ -1332,6 +1415,17 @@ async fn changelist(
                 .unwrap_or(false)
         })
         .collect();
+    // Deadline columns of the model itself: past ones are marked.
+    let deadline_cols: Vec<Option<&'static str>> = display
+        .iter()
+        .map(|p| {
+            meta.fields
+                .iter()
+                .find(|f| f.name == *p && f.deadline)
+                .map(|f| f.column)
+        })
+        .collect();
+    let now = mongodb::bson::DateTime::now();
     let rows: Vec<Value> = docs
         .iter()
         .zip(cells)
@@ -1343,7 +1437,13 @@ async fn changelist(
                 .map(|(i, (t, b))| {
                     let href =
                         (url_cols.get(i) == Some(&true) && is_web_url(&t)).then(|| t.clone());
-                    json!({"text": t, "bool": b, "title": t, "href": href})
+                    let late = deadline_cols
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .and_then(|c| d.get_datetime(c).ok())
+                        .is_some_and(|due| *due < now);
+                    json!({"text": t, "bool": b, "title": t, "href": href, "late": late})
                 })
                 .collect();
             // The first column links to the object: never empty.
