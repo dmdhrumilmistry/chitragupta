@@ -300,8 +300,7 @@ async fn main() -> Result<()> {
             auth::two_factor::disable(&app, u.id).await?;
             auth::session::delete_for_user(&app, u.id, None).await;
             println!(
-                "Two-factor sign-in is off for '{}'; they can set it up again after logging in.",
-                u.username
+                "Two-factor sign-in is off and the user was logged out; they can set it up again after logging in."
             );
         }
         Command::RunTask {

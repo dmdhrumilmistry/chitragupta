@@ -101,7 +101,10 @@ async fn password_step(t: &TestApp, username: &str) -> (StatusCode, Vec<(String,
 }
 
 fn challenge_of(html: &str) -> String {
-    let i = html.find("name=\"challenge\" value=\"").expect(html) + 24;
+    let i = html
+        .find("name=\"challenge\" value=\"")
+        .expect("the code step carries a challenge")
+        + 24;
     html[i..i + 40].to_string()
 }
 
@@ -231,7 +234,7 @@ async fn two_factor_sign_in() {
     // Logging in: the password, then the code.
     let (s, set, html) = password_step(&t, "admin").await;
     assert_eq!(s, StatusCode::OK);
-    assert!(html.contains("Code from your authenticator app"), "{html}");
+    assert!(html.contains("Code from your authenticator app"));
     assert!(
         !set.iter().any(|(k, _)| k == "sessionid"),
         "no session before the code"
@@ -239,7 +242,7 @@ async fn two_factor_sign_in() {
     let challenge = challenge_of(&html);
     let (s, set, html, _) = code_step(&t, &challenge, "123456").await;
     assert_eq!(s, StatusCode::OK);
-    assert!(html.contains("That code is not right"), "{html}");
+    assert!(html.contains("That code is not right"));
     assert!(!set.iter().any(|(k, _)| k == "sessionid"));
     forget_last_step(&t, admin.id).await;
     let code = code_now(&secret);
@@ -318,7 +321,7 @@ async fn two_factor_sign_in() {
     let (_, _, html, _) = code_step(&t, &challenge, "000000").await;
     assert!(html.contains("That code is not right"), "two wrong so far");
     let (_, _, html, _) = code_step(&t, &challenge, "000000").await;
-    assert!(html.contains("Too many failed attempts"), "{html}");
+    assert!(html.contains("Too many failed attempts"));
     let (_, _, html) = password_step(&t, "admin").await;
     assert!(html.contains("Too many failed attempts"));
     auth::clear_failures(&t.app, "admin").await;
