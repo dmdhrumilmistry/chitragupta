@@ -239,10 +239,33 @@ pub async fn render_form(
             None,
         ),
     };
+    // Notes on the object, newest last, with a form to add one.
+    let notes = match existing {
+        Some(d) if meta.admin.notes => {
+            let id = d.get_object_id("_id").unwrap();
+            let base = format!("{}{}/notes/", list_url(meta), id.to_hex());
+            let list: Vec<Value> = crate::framework::notes::for_object(&ctx.app, meta, id)
+                .await
+                .iter()
+                .map(|n| {
+                    let mut v = crate::framework::notes::to_json(n);
+                    if crate::framework::notes::may_delete(&ctx.user, n) {
+                        v["delete_url"] =
+                            json!(format!("{base}{}/delete/", v["id"].as_str().unwrap_or("")));
+                    }
+                    v
+                })
+                .collect();
+            json!({"list": list, "url": base, "can_add": ctx.can(meta, "change"),
+                   "max": crate::framework::notes::MAX_LEN})
+        }
+        _ => Value::Null,
+    };
     let mut res = ctx
         .render(
             "change_form.html",
             json!({
+                "notes": notes,
                 "title": heading, "heading": heading,
                 "breadcrumbs": crumbs(meta, Some(&crumb)),
                 "fields": fields,
@@ -307,6 +330,7 @@ async fn add_user(ctx: &Ctx, meta: &Arc<ModelMeta>, form: &Form) -> AdminResult 
         last_login: None,
         date_joined: None,
         permissions: vec![],
+        otp_enabled: false,
     };
     for (k, v) in super::check_new_password(form, &fake).errors {
         errors.insert(k.to_string(), v);
@@ -356,16 +380,34 @@ async fn add_token(ctx: &Ctx, meta: &Arc<ModelMeta>, form: &Form) -> AdminResult
         return render_form(ctx, meta, None, Some(form), &errors).await;
     }
     let name = set.get_str("name").unwrap_or("token");
-    let key = auth::create_token(&ctx.app, user_id, name)
+    let expires_at = set.get_datetime("expires_at").ok().copied();
+    if expires_at.is_some_and(|e| e <= mongodb::bson::DateTime::now()) {
+        let mut errors = ValidationErrors::new();
+        errors.insert(
+            "expires_at".into(),
+            vec!["Choose a time in the future.".into()],
+        );
+        return render_form(ctx, meta, None, Some(form), &errors).await;
+    }
+    let expiry = expires_at.map_or(auth::Expiry::Default, auth::Expiry::At);
+    let key = auth::create_token_until(&ctx.app, user_id, name, expiry)
         .await
         .map_err(server_error)?;
+    let expires_at = expires_at.or_else(|| auth::default_token_expiry(&ctx.app));
+    let until = match expires_at {
+        Some(e) => format!(
+            " It works until {}.",
+            e.to_chrono().format("%Y-%m-%d %H:%M UTC")
+        ),
+        None => " It does not expire.".into(),
+    };
     Ok(ctx
         .render(
             "notice.html",
             json!({
                 "title": "API token created", "heading": "API token created",
                 "breadcrumbs": crumbs(meta, Some("Created")),
-                "text": format!("The API token “{name}” was created. Send it as `Authorization: Token <key>`."),
+                "text": format!("The API token “{name}” was created.{until} Send it as `Authorization: Token <key>`."),
                 "secret": key,
                 "links": [{"label": "Back to API tokens", "url": list_url(meta)}],
             }),

@@ -154,6 +154,22 @@ pub fn schema(app: &App, prefix: &str, extra_paths: Map<String, Value>) -> Value
                            "responses": {"204": {"description": ""}}}
             }),
         );
+        if m.admin.notes {
+            let note = json!({"type": "object", "properties": {
+                "id": {"type": "string"}, "author": {"type": "string"},
+                "author_id": {"type": "string", "nullable": true}, "text": {"type": "string"},
+                "created_at": {"type": "string", "format": "date-time"}, "created": {"type": "string"}}});
+            paths.insert(
+                format!("{prefix}/{route}/{{id}}/notes/"),
+                json!({
+                    "get": {"operationId": format!("list_{}_notes", m.model_name), "tags": [tag], "parameters": id,
+                            "responses": {"200": {"description": "The notes, oldest first.", "content": {"application/json": {"schema": {"type": "array", "items": note}}}}}},
+                    "post": {"operationId": format!("add_{}_note", m.model_name), "tags": [tag], "parameters": id,
+                             "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string", "maxLength": crate::framework::notes::MAX_LEN}}}}}},
+                             "responses": {"201": {"description": "", "content": {"application/json": {"schema": note}}}}}
+                }),
+            );
+        }
     }
     paths.extend(extra_paths);
     json!({

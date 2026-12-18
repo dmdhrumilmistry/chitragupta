@@ -31,6 +31,11 @@ and a task scheduler, on MongoDB and Redis.
   accepted risk, in progress, reopen, re-verify) record who triaged what.
   Every night the open secrets are verified again: a secret that was live and
   is now rejected is closed as rotated, one that has become live is announced.
+- **Notes**: every secret, vulnerability and repository has a notes thread
+  on its page (and at `<endpoint>/<id>/notes/` in the API), so the reason
+  for a triage decision stays with the finding. Notes need the permission
+  to change the object, cannot be edited, and can be deleted by their author
+  or a superuser; the audit log records each without copying its text.
 - **Ignore rules**: a rule names a path glob (`tests/**`, `**/*.example`;
   a single `*` stays within a directory), a Kubera detector and/or a
   repository. New findings that match an active rule are closed as false
@@ -106,6 +111,18 @@ and a task scheduler, on MongoDB and Redis.
   policy. After `LOGIN_MAX_FAILURES` failed logins (admin form or API
   Basic auth) a username is locked for `LOGIN_LOCKOUT_SECONDS`, whether or
   not it exists, so the lock does not reveal which accounts do.
+- **Two-factor sign-in**: each user can turn it on from the account menu
+  (Two-factor sign-in): scan a QR code with an authenticator app, confirm a
+  code, and keep the ten single-use recovery codes. Logging in then asks for
+  a code after the password; each code works once, wrong codes count towards
+  the login lock, and an account with two-factor on cannot use its password
+  for the API (it uses tokens). Turning it off needs the password and a
+  code. A superuser can turn it off for someone who lost their phone (bulk
+  action on Users, or `reset-two-factor USER`). With `REQUIRE_2FA=true`
+  staff must set it up before anything else and the API takes tokens only.
+- **API tokens** expire: after `API_TOKEN_TTL_DAYS` (90) by default, or on
+  the date chosen when making one; the list shows and filters by expiry
+  (expired, in 7 or 30 days, later).
 - **REST API** at `/api/core/`: list, create, retrieve, update and delete for
   every model, with filters, search, ordering, pagination, cached lists and
   an OpenAPI schema at `/api/core/schema.json`.
@@ -169,7 +186,8 @@ number of workers can share one Redis queue.
 | `migrate` | Create collections and indexes |
 | `createsuperuser [--username U --email E --noinput]` | With `--noinput` the password comes from `DJANGO_SUPERUSER_PASSWORD` |
 | `changepassword USER` | |
-| `create-token USER [--name N]` | API token, shown once |
+| `create-token USER [--name N] [--days D]` | API token, shown once; expires after `D` days (default `API_TOKEN_TTL_DAYS`, `0`: never) |
+| `reset-two-factor USER` | Turn off a user's two-factor sign-in and log them out |
 | `run-task TASK [--kwargs JSON] [--args JSON] [--queue]` | Run a task now, or queue it |
 | `tasks` | Tasks and the schedule |
 | `check` | Configuration, MongoDB, Kubera detectors, GitHub |
@@ -203,7 +221,8 @@ example `SCHEDULE_SYNC_DEPENDABOT_ALERTS=off`.
 ## REST API
 
 Authenticate with HTTP Basic, an API token (`Authorization: Token <key>`) or
-the admin session (with the `X-CSRFToken` header for writes). Reads need a
+the admin session (with the `X-CSRFToken` header for writes). Accounts with
+two-factor sign-in (and everyone, with `REQUIRE_2FA`) use tokens, not Basic. Reads need a
 logged-in user unless `API_ANON_READ=true`; writes need the model permission
 (`core.add_repo`, ...). Secret values are masked for everyone but superusers.
 
@@ -225,6 +244,8 @@ curl -H "Authorization: Token $TOKEN" http://localhost:8000/api/core/stats/
 
 Endpoints: `repo-owners/`, `repos/`, `assets/`, `secret-scan-results/`,
 `vulnerabilities/`, `ignore-rules/` (each with `export/`), `stats/`, `trigger-task/`,
+`<repos|secret-scan-results|vulnerabilities>/<id>/notes/` (GET, or POST
+`{"text": "..."}`),
 `tasks/`, `tasks/<id>/`, `schema.json`.
 
 ## Configuration
@@ -250,6 +271,8 @@ all. The main ones:
 | `SITE_URL` | | Public address, for links in the digest |
 | `SLA_DAYS` | `critical=7,high=30,medium=90,low=180` | Days to fix an open finding, by severity; `off` for no deadlines |
 | `LOGIN_MAX_FAILURES`, `LOGIN_LOCKOUT_SECONDS` | `5`, `900` | Failed logins (admin or API Basic) before a username is locked, and for how long; `0` turns it off |
+| `REQUIRE_2FA` | `false` | Staff must set up two-factor sign-in; the API takes tokens only |
+| `API_TOKEN_TTL_DAYS` | `90` | Days a new API token works unless another date is chosen; `0`: no expiry |
 | `WORKER_CONCURRENCY`, `TASK_TIME_LIMIT` | `4`, `1800` | |
 
 The GitHub App needs read access to *Metadata*, *Contents*, *Members*

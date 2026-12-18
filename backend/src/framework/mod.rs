@@ -10,6 +10,7 @@ pub mod auth;
 pub mod cache;
 pub mod export;
 pub mod middleware;
+pub mod notes;
 pub mod orm;
 pub mod server;
 pub mod signals;

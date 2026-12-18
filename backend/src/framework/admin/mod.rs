@@ -5,6 +5,8 @@
 //! creation, and a task monitor (what Flower showed).
 
 mod forms;
+mod notes;
+mod two_factor;
 mod users;
 
 use std::collections::{BTreeMap, HashMap};
@@ -15,7 +17,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use mongodb::bson::{Bson, Document, doc, oid::ObjectId};
 use serde_json::{Value, json};
 
@@ -69,6 +71,8 @@ pub fn templates_with(
         ("tasks.html", include_str!("templates/tasks.html")),
         ("history.html", include_str!("templates/history.html")),
         ("search.html", include_str!("templates/search.html")),
+        ("login_2fa.html", include_str!("templates/login_2fa.html")),
+        ("two_factor.html", include_str!("templates/two_factor.html")),
         (
             "task_detail.html",
             include_str!("templates/task_detail.html"),
@@ -98,6 +102,11 @@ pub fn routes() -> Router<App> {
     Router::new()
         .route("/admin/", get(index))
         .route("/admin/login/", get(login_form).post(login))
+        .route("/admin/login/verify/", post(two_factor::verify))
+        .route(
+            "/admin/two_factor/",
+            get(two_factor::page).post(two_factor::save),
+        )
         .route("/admin/logout/", get(logout_get).post(logout))
         .route(
             "/admin/password_change/",
@@ -130,6 +139,11 @@ pub fn routes() -> Router<App> {
             get(user_password_form).post(user_password_change),
         )
         .route("/admin/{app}/{model}/{id}/history/", get(history))
+        .route("/admin/{app}/{model}/{id}/notes/", post(notes::add))
+        .route(
+            "/admin/{app}/{model}/{id}/notes/{note}/delete/",
+            post(notes::delete),
+        )
         .route("/admin/search/", get(search))
 }
 
@@ -329,6 +343,13 @@ impl Ctx {
         match identity.user() {
             Some(u) if u.is_active && u.is_staff => {
                 let user = u.clone();
+                // REQUIRE_2FA: set it up before anything else.
+                if app.settings.require_two_factor
+                    && !user.otp_enabled
+                    && !path.starts_with(two_factor::PATH)
+                {
+                    return Err(Redirect::to(two_factor::PATH).into_response());
+                }
                 let (csrf, new_csrf) = session::csrf_token(headers);
                 Ok(Ctx {
                     app: app.clone(),
@@ -369,7 +390,8 @@ impl Ctx {
         o.insert(
             "user".into(),
             json!({"username": self.user.username, "is_staff": self.user.is_staff,
-                   "is_superuser": self.user.is_superuser,
+                   "is_superuser": self.user.is_superuser, "otp_enabled": self.user.otp_enabled,
+                   "tokens": self.user.has_perm("framework.view_apitoken") || self.user.has_perm("framework.add_apitoken"),
                    "initial": self.user.username.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()}),
         );
         o.insert("nav".into(), self.nav());
@@ -628,16 +650,34 @@ async fn login(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Respo
             );
         }
     };
-    // A new session key on login (session fixation).
-    if let Some(old) = session::parse_cookies(&headers).get(session::SESSION_COOKIE) {
-        session::delete(&app, old).await;
+    if user.otp_enabled {
+        return two_factor::challenge(&app, &headers, &user, &next, None).await;
     }
-    let s = match session::create(&app, user.id).await {
+    start_session(&app, &headers, &user, &next, None).await
+}
+
+/// Log `user` in: a new session (and CSRF token), then on to `next`.
+async fn start_session(
+    app: &App,
+    headers: &HeaderMap,
+    user: &User,
+    next: &str,
+    message: Option<String>,
+) -> Response {
+    // A new session key on login (session fixation).
+    if let Some(old) = session::parse_cookies(headers).get(session::SESSION_COOKIE) {
+        session::delete(app, old).await;
+    }
+    let s = match session::create(app, user.id).await {
         Ok(s) => s,
         Err(e) => return server_error(e),
     };
-    tracing::info!(username, "admin login");
-    let mut res = Redirect::to(&safe_next(Some(&next))).into_response();
+    if let Some(m) = message {
+        session::add_message(app, &s.key, "warning", m).await;
+    }
+    tracing::info!(username = %user.username, "admin login");
+    let app = app.clone();
+    let mut res = Redirect::to(&safe_next(Some(next))).into_response();
     res.headers_mut()
         .append(header::SET_COOKIE, session::session_cookie(&app, &s.key));
     // Rotate the CSRF token too.
@@ -959,8 +999,18 @@ const DEADLINE_PRESETS: &[(&str, &str)] = &[
     ("later", "Due later"),
 ];
 
+/// The filters of an expiry date (`Field::expiry`).
+const EXPIRY_PRESETS: &[(&str, &str)] = &[
+    ("overdue", "Expired"),
+    ("next7", "Expires in 7 days"),
+    ("next30", "Expires in 30 days"),
+    ("later", "Expires later"),
+];
+
 fn presets(f: &Field) -> &'static [(&'static str, &'static str)] {
-    if f.deadline {
+    if f.expiry {
+        EXPIRY_PRESETS
+    } else if f.deadline {
         DEADLINE_PRESETS
     } else {
         DATE_PRESETS
@@ -1416,13 +1466,13 @@ async fn changelist(
         })
         .collect();
     // Deadline columns of the model itself: past ones are marked.
-    let deadline_cols: Vec<Option<&'static str>> = display
+    let deadline_cols: Vec<Option<(&'static str, &'static str)>> = display
         .iter()
         .map(|p| {
             meta.fields
                 .iter()
                 .find(|f| f.name == *p && f.deadline)
-                .map(|f| f.column)
+                .map(|f| (f.column, if f.expiry { "expired" } else { "overdue" }))
         })
         .collect();
     let now = mongodb::bson::DateTime::now();
@@ -1441,8 +1491,8 @@ async fn changelist(
                         .get(i)
                         .copied()
                         .flatten()
-                        .and_then(|c| d.get_datetime(c).ok())
-                        .is_some_and(|due| *due < now);
+                        .and_then(|(c, label)| Some((d.get_datetime(c).ok()?, label)))
+                        .and_then(|(due, label)| (*due < now).then_some(label));
                     json!({"text": t, "bool": b, "title": t, "href": href, "late": late})
                 })
                 .collect();

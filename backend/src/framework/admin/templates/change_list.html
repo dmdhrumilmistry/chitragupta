@@ -35,7 +35,7 @@
               {% if loop.first %}<th scope="row" data-l="{{ label }}"><a href="{{ r.url }}">{{ cell.text }}</a></th>
               {% elif cell.bool is not none %}<td data-l="{{ label }}"><span class="bool {{ 'yes' if cell.bool else 'no' }}">{{ 'Yes' if cell.bool else 'No' }}</span></td>
               {% elif cell.href %}<td data-l="{{ label }}"><a href="{{ cell.href }}" class="ext" target="_blank" rel="noopener noreferrer" title="{{ cell.title }}">Open</a></td>
-              {% else %}<td data-l="{{ label }}" title="{{ cell.title }}" class="{{ 'num' if columns[loop.index0].num }}{{ 'date' if columns[loop.index0].date }}{{ ' blank' if cell.text in ['', '-'] }}{{ ' late' if cell.late }}">{% if cell.late %}<span class="due">{{ cell.text }} <span class="state failure">overdue</span></span>{% else %}{{ cell.text }}{% endif %}</td>{% endif %}
+              {% else %}<td data-l="{{ label }}" title="{{ cell.title }}" class="{{ 'num' if columns[loop.index0].num }}{{ 'date' if columns[loop.index0].date }}{{ ' blank' if cell.text in ['', '-'] }}{{ ' late' if cell.late }}">{% if cell.late %}<span class="due">{{ cell.text }} <span class="state failure">{{ cell.late }}</span></span>{% else %}{{ cell.text }}{% endif %}</td>{% endif %}
             {% endfor %}
           </tr>
         {% else %}

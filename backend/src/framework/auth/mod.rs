@@ -9,6 +9,8 @@
 
 pub mod hashers;
 pub mod session;
+pub mod totp;
+pub mod two_factor;
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
@@ -61,6 +63,15 @@ pub fn install(b: &mut AppBuilder) {
                     .verbose("user permissions")
                     .help("Permission codenames, one per line (e.g. core.change_repo, or core.* for every core permission)."),
             )
+            .field(
+                Field::bool("otp_enabled")
+                    .read_only()
+                    .verbose("two-factor")
+                    .help("Signs in with a code from an authenticator app as well as the password."),
+            )
+            .field(Field::char("otp_secret", 64).optional().hidden().read_only())
+            .field(Field::string_list("otp_recovery").blank().hidden().read_only())
+            .field(Field::int("otp_last_step").optional().hidden().read_only())
             .ordering(&["username"])
             .display(|d| d.get_str("username").unwrap_or("").to_string())
             .admin(AdminOptions {
@@ -72,11 +83,19 @@ pub fn install(b: &mut AppBuilder) {
                     "is_active",
                     "is_staff",
                     "is_superuser",
+                    "otp_enabled",
                     "last_login",
                     "date_joined",
                 ],
                 search_fields: vec!["username", "first_name", "last_name", "email"],
-                list_filter: vec!["is_active", "is_staff", "is_superuser", "last_login", "date_joined"],
+                list_filter: vec![
+                    "is_active",
+                    "is_staff",
+                    "is_superuser",
+                    "otp_enabled",
+                    "last_login",
+                    "date_joined",
+                ],
                 list_per_page: 100,
                 actions: vec![
                     AdminAction::new("activate", "Activate selected users", |r| async move {
@@ -85,6 +104,11 @@ pub fn install(b: &mut AppBuilder) {
                     AdminAction::new("deactivate", "Deactivate selected users", |r| async move {
                         set_active(r, false).await
                     }),
+                    AdminAction::new(
+                        "reset_two_factor",
+                        "Turn off two-factor for selected users",
+                        reset_two_factor,
+                    ),
                 ],
                 ..Default::default()
             }),
@@ -97,6 +121,14 @@ pub fn install(b: &mut AppBuilder) {
             .field(Field::char("key_hash", 64).hidden().read_only().unique())
             .field(Field::datetime("created_at").auto_now_add())
             .field(Field::datetime("last_used_at").optional().read_only())
+            .field(
+                Field::datetime("expires_at")
+                    .optional()
+                    .expiry()
+                    .verbose("expires")
+                    .help("When the token stops working. Left empty, a new token expires after API_TOKEN_TTL_DAYS (90 days unless set otherwise)."),
+            )
+            .index(&["expires_at"])
             .ordering(&["-created_at"])
             .display(|d| {
                 format!(
@@ -106,9 +138,16 @@ pub fn install(b: &mut AppBuilder) {
                 )
             })
             .admin(AdminOptions {
-                list_display: vec!["name", "user", "prefix", "created_at", "last_used_at"],
+                list_display: vec![
+                    "name",
+                    "user",
+                    "prefix",
+                    "created_at",
+                    "last_used_at",
+                    "expires_at",
+                ],
                 search_fields: vec!["name", "prefix", "user__username"],
-                list_filter: vec!["user", "created_at", "last_used_at"],
+                list_filter: vec!["user", "expires_at", "created_at", "last_used_at"],
                 list_per_page: 100,
                 ..Default::default()
             }),
@@ -146,6 +185,34 @@ async fn set_active(r: ActionRequest, active: bool) -> anyhow::Result<String> {
     Ok(msg)
 }
 
+/// For someone who lost their phone and their recovery codes: superusers
+/// only, and never for oneself (that is done on one's own two-factor page).
+async fn reset_two_factor(r: ActionRequest) -> anyhow::Result<String> {
+    let users = r.app.objects(USER)?;
+    let actor = users
+        .find_one(doc! {"username": &r.username})
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("unknown user"))?;
+    anyhow::ensure!(
+        actor.get_bool("is_superuser").unwrap_or(false),
+        "Only superusers can turn off someone else's two-factor sign-in."
+    );
+    let me = actor.get_object_id("_id").ok();
+    let mut n = 0;
+    for id in r.ids.iter().filter(|i| Some(**i) != me) {
+        if users.count(doc! {"_id": id, "otp_enabled": true}).await? > 0 {
+            two_factor::disable(&r.app, *id).await?;
+            session::delete_for_user(&r.app, *id, None).await;
+            n += 1;
+        }
+    }
+    tracing::warn!(by = %r.username, users = n, "two-factor turned off by a superuser");
+    Ok(format!(
+        "Two-factor sign-in was turned off for {n} user{}; they were logged out and can set it up again.",
+        if n == 1 { "" } else { "s" }
+    ))
+}
+
 fn default_true() -> bool {
     true
 }
@@ -175,6 +242,8 @@ pub struct User {
     pub date_joined: Option<bson::DateTime>,
     #[serde(default)]
     pub permissions: Vec<String>,
+    #[serde(default)]
+    pub otp_enabled: bool,
 }
 
 impl Model for User {
@@ -269,7 +338,6 @@ pub async fn set_password(app: &App, user_id: ObjectId, raw: &str) -> Result<(),
     Ok(())
 }
 
-/// Check credentials; upgrades old hashes and records `last_login` on success.
 fn failures_key(username: &str) -> String {
     format!("login-failures:{}", hash_key(&username.to_lowercase()))
 }
@@ -287,7 +355,8 @@ pub async fn is_locked(app: &App, username: &str) -> bool {
             .is_some_and(|n| n >= max as i64)
 }
 
-async fn login_failed(app: &App, username: &str) {
+/// Count a failed login (a wrong password or a wrong two-factor code).
+pub async fn login_failed(app: &App, username: &str) {
     if app.settings.login_max_failures == 0 {
         return;
     }
@@ -304,8 +373,15 @@ async fn login_failed(app: &App, username: &str) {
     }
 }
 
+/// Forget a username's failed logins, once it has fully signed in.
+pub async fn clear_failures(app: &App, username: &str) {
+    app.cache.delete(&failures_key(username)).await;
+}
+
 /// Check a username and password. Failures are counted per username; once
 /// it is locked, even the right password is refused until the lock expires.
+/// With two-factor on, the count is kept until the code is right too, so the
+/// password cannot be used to reset guesses at the code.
 pub async fn authenticate(app: &App, username: &str, password: &str) -> Option<User> {
     if is_locked(app, username).await {
         let _ = hashers::check_password(password, DUMMY_HASH.as_str());
@@ -323,7 +399,9 @@ pub async fn authenticate(app: &App, username: &str, password: &str) -> Option<U
         login_failed(app, username).await;
         return None;
     }
-    app.cache.delete(&failures_key(username)).await;
+    if !user.otp_enabled {
+        clear_failures(app, username).await;
+    }
     let mut set = doc! {"last_login": bson::DateTime::now()};
     if checked.needs_upgrade {
         set.insert("password", hashers::make_password(password));
@@ -344,8 +422,42 @@ fn hash_key(key: &str) -> String {
     hex::encode(Sha256::digest(key.as_bytes()))
 }
 
-/// Create an API token; the key is returned once and only its hash stored.
+/// Create an API token that expires after `API_TOKEN_TTL_DAYS`; the key is
+/// returned once and only its hash stored.
 pub async fn create_token(app: &App, user_id: ObjectId, name: &str) -> Result<String, OrmError> {
+    create_token_until(app, user_id, name, Expiry::Default).await
+}
+
+/// When a new token stops working.
+#[derive(Debug, Clone, Copy)]
+pub enum Expiry {
+    /// After `API_TOKEN_TTL_DAYS`.
+    Default,
+    At(bson::DateTime),
+    Never,
+}
+
+/// When a token made now expires by default (`None`: never).
+pub fn default_token_expiry(app: &App) -> Option<bson::DateTime> {
+    app.settings.api_token_ttl.map(|ttl| {
+        bson::DateTime::from_millis(
+            bson::DateTime::now().timestamp_millis() + ttl.as_millis() as i64,
+        )
+    })
+}
+
+/// Create an API token that expires as chosen.
+pub async fn create_token_until(
+    app: &App,
+    user_id: ObjectId,
+    name: &str,
+    expires: Expiry,
+) -> Result<String, OrmError> {
+    let expires_at = match expires {
+        Expiry::Default => default_token_expiry(app),
+        Expiry::At(t) => Some(t),
+        Expiry::Never => None,
+    };
     let key = format!("cg_{}", session::random_token(40));
     let prefix: String = key.chars().take(10).collect();
     app.objects(TOKEN)
@@ -356,6 +468,7 @@ pub async fn create_token(app: &App, user_id: ObjectId, name: &str) -> Result<St
             "prefix": prefix,
             "key_hash": hash_key(&key),
             "last_used_at": Bson::Null,
+            "expires_at": expires_at.map_or(Bson::Null, Bson::DateTime),
         })
         .await?;
     Ok(key)
@@ -365,7 +478,9 @@ async fn user_for_token(app: &App, key: &str) -> Option<User> {
     let coll = app.db.collection::<bson::Document>("framework_apitoken");
     let t = coll
         .find_one_and_update(
-            doc! {"key_hash": hash_key(key)},
+            // Tokens made before expiry dates existed have none.
+            doc! {"key_hash": hash_key(key),
+            "$or": [{"expires_at": Bson::Null}, {"expires_at": {"$gt": bson::DateTime::now()}}]},
             doc! {"$set": {"last_used_at": bson::DateTime::now()}},
         )
         .await
@@ -461,6 +576,12 @@ impl Identity {
                         "Invalid basic header. Credentials string should not contain spaces.",
                     ))?;
                     return match authenticate(app, u, p).await {
+                        // A password alone is not enough for these accounts.
+                        Some(user) if user.otp_enabled || app.settings.require_two_factor => {
+                            Err(AuthError::Invalid(
+                                "Two-factor sign-in is required: use an API token instead of a password.",
+                            ))
+                        }
                         Some(user) => Ok(Identity::User {
                             user,
                             method: Method::Basic,
@@ -476,7 +597,7 @@ impl Identity {
                             method: Method::Token,
                             session_key: None,
                         }),
-                        None => Err(AuthError::Invalid("Invalid token.")),
+                        None => Err(AuthError::Invalid("Invalid or expired token.")),
                     };
                 }
                 _ => {}
@@ -554,6 +675,7 @@ mod tests {
             last_login: None,
             date_joined: None,
             permissions: perms.iter().map(|s| s.to_string()).collect(),
+            otp_enabled: false,
         }
     }
 
