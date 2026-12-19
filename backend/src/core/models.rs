@@ -290,6 +290,12 @@ pub fn register(b: &mut AppBuilder) {
             .field(Field::char("triaged_by", 150).optional().read_only())
             .field(Field::datetime("triaged_at").optional().read_only())
             .field(
+                Field::datetime("closed_at")
+                    .optional()
+                    .read_only()
+                    .help("When it stopped being open; kept up to date with the due date."),
+            )
+            .field(
                 Field::foreign_key("assignee", crate::framework::auth::USER, OnDelete::SetNull)
                     .optional()
                     .help("Who is fixing it."),
@@ -401,6 +407,12 @@ pub fn register(b: &mut AppBuilder) {
             .field(Field::json("raw_data").optional())
             .field(Field::char("triaged_by", 150).optional().read_only())
             .field(Field::datetime("triaged_at").optional().read_only())
+            .field(
+                Field::datetime("closed_at")
+                    .optional()
+                    .read_only()
+                    .help("When it stopped being open; kept up to date with the due date."),
+            )
             .field(
                 Field::foreign_key("assignee", crate::framework::auth::USER, OnDelete::SetNull)
                     .optional()

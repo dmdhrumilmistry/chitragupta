@@ -44,33 +44,36 @@ fn ms_for(app: &App, severity: Bson) -> Bson {
     .into()
 }
 
+/// Whether a document of `model` is open, as an aggregation expression.
+fn open_expr(model: &str) -> Bson {
+    if model == SECRET_SCAN_RESULT {
+        doc! {"$and": [
+            {"$ne": ["$is_rotated", true]},
+            {"$ne": ["$is_false_positive", true]},
+        ]}
+        .into()
+    } else {
+        doc! {"$in": [{"$ifNull": ["$state", "open"]}, ACTIVE_VULN_STATES]}.into()
+    }
+}
+
 /// The `due_at` expression for documents of `model`.
 fn due_expr(app: &App, model: &str) -> Document {
-    let (open, severity): (Bson, Bson) = if model == SECRET_SCAN_RESULT {
-        (
-            doc! {"$and": [
-                {"$ne": ["$is_rotated", true]},
-                {"$ne": ["$is_false_positive", true]},
-            ]}
-            .into(),
-            doc! {"$cond": [
-                {"$eq": ["$is_verified", true]},
-                "critical",
-                {"$ifNull": ["$severity", "high"]},
-            ]}
-            .into(),
-        )
+    let severity: Bson = if model == SECRET_SCAN_RESULT {
+        doc! {"$cond": [
+            {"$eq": ["$is_verified", true]},
+            "critical",
+            {"$ifNull": ["$severity", "high"]},
+        ]}
+        .into()
     } else {
-        (
-            doc! {"$in": ["$state", ACTIVE_VULN_STATES]}.into(),
-            Bson::String("$severity".into()),
-        )
+        Bson::String("$severity".into())
     };
     doc! {"$let": {
         "vars": {"ms": ms_for(app, severity)},
         "in": {"$cond": [
             {"$and": [
-                open,
+                open_expr(model),
                 {"$ne": ["$$ms", Bson::Null]},
                 {"$eq": [{"$type": "$created_at"}, "date"]},
             ]},
@@ -80,14 +83,34 @@ fn due_expr(app: &App, model: &str) -> Document {
     }}
 }
 
-/// Recompute `due_at` of the matching findings; returns how many changed.
+/// The `closed_at` expression: when a finding stopped being open (kept once
+/// set; a rotation or triage time when known, else now), null while open.
+fn closed_expr(model: &str) -> Document {
+    let when: Vec<Bson> = if model == SECRET_SCAN_RESULT {
+        vec![
+            "$closed_at".into(),
+            "$rotated_at".into(),
+            "$triaged_at".into(),
+            "$$NOW".into(),
+        ]
+    } else {
+        vec!["$closed_at".into(), "$triaged_at".into(), "$$NOW".into()]
+    };
+    doc! {"$cond": [open_expr(model), Bson::Null, {"$ifNull": when}]}
+}
+
+/// Recompute `due_at` and `closed_at` of the matching findings; returns how
+/// many changed.
 pub async fn apply(app: &App, model: &str, filter: Document) -> Result<u64> {
     let objects = app.objects(model)?;
     let r = objects
         .collection()
         .update_many(
             filter,
-            vec![doc! {"$set": {"due_at": due_expr(app, model)}}],
+            vec![doc! {"$set": {
+                "due_at": due_expr(app, model),
+                "closed_at": closed_expr(model),
+            }}],
         )
         .await?;
     if r.modified_count > 0 {

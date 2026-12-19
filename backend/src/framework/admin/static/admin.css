@@ -324,6 +324,29 @@ table.bars tr:hover th a, table.bars tr:hover td.num { color: var(--accent); }
 .columns .col { flex: 1; height: 100%; display: flex; align-items: flex-end; border-radius: 3px 3px 0 0; }
 .columns .col:hover { background: var(--surface-2); }
 .columns .col span { display: block; width: 100%; background: var(--clay); border-radius: 3px 3px 0 0; }
+/* Weekly opened vs. closed: paired bars on one scale. Opened is the clay
+   mark, closed blue; validated for colour-vision deficiency on both themes. */
+.panel.wide { grid-column: 1 / -1; }
+.legend { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .5rem; font-size: 13px; margin: -.2rem 0 .5rem; }
+.legend .key { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.legend .key.closed { margin-left: .6rem; }
+.legend .muted { margin-left: .6rem; }
+.key.opened, .pairs .o { background: light-dark(#c96442, #d9744f); }
+.key.closed, .pairs .c { background: light-dark(#257de0, #338ced); }
+.pairs { display: flex; align-items: flex-end; gap: 4px; height: 140px; border-bottom: 1px solid var(--border); }
+.pairs .pair { position: relative; flex: 1; height: 100%; display: flex; align-items: flex-end; gap: 2px; padding: 0 1px; border-radius: 4px 4px 0 0; outline: none; }
+.pairs .pair:hover, .pairs .pair:focus-visible { background: var(--surface-2); }
+.pairs .o, .pairs .c { flex: 1; min-height: 0; border-radius: 4px 4px 0 0; }
+.pairs .tip { display: none; position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%); z-index: 2; white-space: nowrap; padding: .35rem .55rem; border-radius: 8px; font-size: 12px; background: var(--ink); color: var(--surface); pointer-events: none; }
+.pairs .pair:first-child .tip, .pairs .pair:nth-child(2) .tip { left: 0; transform: none; }
+.pairs .pair:last-child .tip, .pairs .pair:nth-last-child(2) .tip { left: auto; right: 0; transform: none; }
+.pairs .pair:hover .tip, .pairs .pair:focus-visible .tip { display: block; }
+.flow-table, .fix-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.flow-table th, .flow-table td, .fix-table th, .fix-table td { padding: .35rem .5rem; border-bottom: 1px solid var(--border); text-align: left; }
+.flow-table .num, .fix-table .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.fix-table thead th { color: var(--muted); font-weight: 500; font-size: 13px; }
+.fix-table tbody th { font-weight: 500; }
+.fix-table tr.unassigned th { color: var(--muted); font-style: italic; }
 .scale, .axis { color: var(--muted); font-size: 12px; }
 .scale { margin-bottom: .2rem; }
 .axis { display: flex; justify-content: space-between; margin: .25rem 0 .5rem; }

@@ -2508,3 +2508,150 @@ async fn bulk_triage_from_search() {
     );
     t.finish().await;
 }
+
+#[tokio::test]
+async fn weekly_flow_and_time_to_fix() {
+    let t = TestApp::new("trends").await;
+    let root = t.user("root", password(), true).await;
+    let dev = t.user("dev", password(), false).await;
+    let key = chitragupta::framework::auth::create_token(&t.app, root.id, "ci")
+        .await
+        .unwrap();
+    let auth = format!("Token {key}");
+    let secrets = t.app.objects(SECRET_SCAN_RESULT).unwrap();
+    let days_ago = |d: i64| {
+        mongodb::bson::DateTime::from_millis(
+            mongodb::bson::DateTime::now().timestamp_millis() - d * 86_400_000,
+        )
+    };
+    // Found ten days ago, assigned to dev, rotated two days ago: 8 days to fix.
+    let fixed = secrets
+        .create(
+            doc! {"file_path": "a", "secret_type": "x", "secret_value": "v", "assignee_id": dev.id},
+        )
+        .await
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+    secrets
+        .collection()
+        .update_one(
+            doc! {"_id": fixed},
+            doc! {"$set": {"created_at": days_ago(10)}},
+        )
+        .await
+        .unwrap();
+    let rotated = days_ago(2);
+    secrets
+        .update(fixed, doc! {"is_rotated": true, "rotated_at": rotated})
+        .await
+        .unwrap();
+    let d = secrets.get(fixed).await.unwrap().unwrap();
+    assert_eq!(
+        d.get_datetime("closed_at").unwrap(),
+        &rotated,
+        "rotation time kept"
+    );
+    // Still open, assigned to dev and overdue; and one unassigned.
+    let open = secrets
+        .create(
+            doc! {"file_path": "b", "secret_type": "x", "secret_value": "v", "assignee_id": dev.id},
+        )
+        .await
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+    secrets
+        .collection()
+        .update_one(doc! {"_id": open}, doc! {"$set": {"due_at": days_ago(1)}})
+        .await
+        .unwrap();
+    assert!(
+        secrets
+            .get(open)
+            .await
+            .unwrap()
+            .unwrap()
+            .get("closed_at")
+            .unwrap()
+            .as_null()
+            .is_some()
+    );
+    secrets
+        .create(doc! {"file_path": "c", "secret_type": "x", "secret_value": "v"})
+        .await
+        .unwrap();
+    // A vulnerability dismissed now: closed now.
+    let vulns = t.app.objects(VULNERABILITY).unwrap();
+    let v = vulns
+        .create(doc! {"source": "manual", "external_id": "1", "title": "t", "severity": "low", "state": "open"})
+        .await
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+    vulns
+        .update(v, doc! {"state": "accepted_risk"})
+        .await
+        .unwrap();
+    assert!(
+        vulns
+            .get(v)
+            .await
+            .unwrap()
+            .unwrap()
+            .get_datetime("closed_at")
+            .is_ok()
+    );
+    // Reopened: open again.
+    vulns.update(v, doc! {"state": "open"}).await.unwrap();
+    assert!(
+        vulns
+            .get(v)
+            .await
+            .unwrap()
+            .unwrap()
+            .get("closed_at")
+            .unwrap()
+            .as_null()
+            .is_some()
+    );
+    vulns.update(v, doc! {"state": "fixed"}).await.unwrap();
+
+    let (s, st) = t.json(get("/api/core/stats/?days=30", Some(&auth))).await;
+    assert_eq!(s, 200, "{st}");
+    let flow = &st["flow"];
+    assert_eq!(flow["weeks"].as_array().unwrap().len(), 8);
+    assert_eq!(flow["opened"], 4, "{flow}");
+    assert_eq!(flow["closed"], 2);
+    let this_week = flow["weeks"].as_array().unwrap().last().unwrap();
+    assert_eq!(this_week["vulnerabilities_closed"], 1);
+    let people = st["fix_times"].as_array().unwrap();
+    let devrow = people.iter().find(|p| p["name"] == "dev").unwrap();
+    assert_eq!(devrow["closed"], 1);
+    assert_eq!(devrow["mean_days_to_fix"], 8.0);
+    assert_eq!(devrow["open"], 1);
+    assert_eq!(devrow["overdue"], 1);
+    let last = people.last().unwrap();
+    assert_eq!(last["name"], "Unassigned");
+    assert_eq!(last["open"], 1);
+
+    // The overview renders both.
+    let session = chitragupta::framework::auth::session::create(&t.app, root.id)
+        .await
+        .unwrap();
+    let (s, _, body) = t
+        .request(
+            Request::get("/admin/dashboard/?days=30")
+                .header(header::HOST, "localhost")
+                .header(header::COOKIE, format!("sessionid={}", session.key))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let html = unescape(&body);
+    assert!(html.contains("Opened vs. closed, weekly"));
+    assert!(html.contains("Time to fix, by person"));
+    assert!(html.contains(&format!("assignee={}", dev.id.to_hex())));
+    t.finish().await;
+}
