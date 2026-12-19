@@ -181,6 +181,25 @@ impl GitHub {
 
     /// One request, retried on rate limits and server errors.
     async fn request(&self, method: Method, path_or_url: &str) -> Result<reqwest::Response> {
+        self.request_with(method, path_or_url, None).await
+    }
+
+    /// A request with a JSON body; the answer's JSON (`null` when empty).
+    pub async fn send_json(&self, method: Method, path: &str, body: &Value) -> Result<Value> {
+        let res = self.request_with(method, path, Some(body)).await?;
+        let bytes = res.bytes().await?;
+        if bytes.is_empty() {
+            return Ok(Value::Null);
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    async fn request_with(
+        &self,
+        method: Method,
+        path_or_url: &str,
+        body: Option<&Value>,
+    ) -> Result<reqwest::Response> {
         let url = self.url(path_or_url);
         // Pagination links must stay on the API host.
         if !url.starts_with(&self.api) {
@@ -189,14 +208,16 @@ impl GitHub {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            let res = self
+            let mut req = self
                 .http
                 .request(method.clone(), &url)
                 .bearer_auth(self.token().await?)
                 .header(header::ACCEPT, "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .send()
-                .await;
+                .header("X-GitHub-Api-Version", "2022-11-28");
+            if let Some(b) = body {
+                req = req.json(b);
+            }
+            let res = req.send().await;
             let res = match res {
                 Ok(r) => r,
                 Err(e) if attempt < 4 => {

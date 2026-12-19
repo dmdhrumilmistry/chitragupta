@@ -23,6 +23,7 @@ use crate::framework::tasks::{Kwargs, KwargsExt, Param, TaskQueue, TaskRegistry}
 
 pub const VERIFY_SECRETS: &str = "verify_secrets";
 pub const REVERIFY_OPEN_SECRETS: &str = "reverify_open_secrets";
+pub const REOPEN_EXPIRED_RISKS: &str = "reopen_expired_risks";
 
 pub fn register(t: &mut TaskRegistry) {
     t.register(
@@ -43,6 +44,48 @@ pub fn register(t: &mut TaskRegistry) {
         ],
         reverify_open_secrets,
     );
+    t.register(
+        REOPEN_EXPIRED_RISKS,
+        "Reopen vulnerabilities whose accepted risk has expired (accepted_until has passed).",
+        vec![],
+        |app, _| async move { reopen_expired_risks(&app).await },
+    );
+}
+
+/// Vulnerabilities accepted until a date that has passed are open again:
+/// their deadline is set anew and the audit log says why.
+pub async fn reopen_expired_risks(app: &App) -> Result<Value> {
+    let vulns = app.objects(VULNERABILITY)?;
+    let filter = doc! {"state": "accepted_risk", "accepted_until": {"$lt": now()}};
+    let docs = vulns.all(filter).await?;
+    if docs.is_empty() {
+        return Ok(json!({"ok": true, "reopened": 0}));
+    }
+    let ids: Vec<ObjectId> = docs
+        .iter()
+        .filter_map(|d| d.get_object_id("_id").ok())
+        .collect();
+    let n = vulns
+        .update_where(
+            doc! {"_id": {"$in": ids.clone()}},
+            doc! {"state": "open", "accepted_until": Bson::Null,
+            "triaged_by": "risk acceptance expired", "triaged_at": now()},
+        )
+        .await?;
+    sla::apply_quietly(app, VULNERABILITY, doc! {"_id": {"$in": ids.clone()}}).await;
+    let repos = repo_stats::repos_of(app, VULNERABILITY, &ids).await;
+    repo_stats::refresh_quietly(app, repos).await;
+    let model = app.model(VULNERABILITY)?;
+    crate::framework::audit::record_many(
+        app,
+        "system",
+        &model,
+        &docs,
+        "reopen",
+        "The accepted risk expired; reopened.",
+    )
+    .await;
+    Ok(json!({"ok": true, "reopened": n}))
 }
 
 /// Secrets nobody has dealt with yet.
@@ -445,24 +488,47 @@ pub fn secret_actions() -> Vec<AdminAction> {
         SECRET_SCAN_RESULT,
         ("secret was", "secrets were"),
     ))
+    .chain([super::issues::action(SECRET_SCAN_RESULT)])
     .collect()
 }
 
 fn vuln_state(name: &'static str, label: &'static str, state: &'static str) -> AdminAction {
+    vuln_state_until(name, label, state, None)
+}
+
+/// Set the state of the selected vulnerabilities; an accepted risk lasts
+/// `days` days (`None`: for good).
+fn vuln_state_until(
+    name: &'static str,
+    label: &'static str,
+    state: &'static str,
+    days: Option<i64>,
+) -> AdminAction {
     AdminAction::new(name, label, move |r| async move {
+        let until = match days {
+            Some(d) => Bson::DateTime(bson::DateTime::from_chrono(
+                chrono::Utc::now() + chrono::Duration::days(d),
+            )),
+            None => Bson::Null,
+        };
         let n = r
             .app
             .objects(VULNERABILITY)?
             .update_where(
                 doc! {"_id": {"$in": r.ids.clone()}},
-                doc! {"state": state, "triaged_by": &r.username, "triaged_at": now()},
+                doc! {"state": state, "accepted_until": until.clone(),
+                "triaged_by": &r.username, "triaged_at": now()},
             )
             .await?;
         sla::apply_quietly(&r.app, VULNERABILITY, doc! {"_id": {"$in": r.ids.clone()}}).await;
         let repos = repo_stats::repos_of(&r.app, VULNERABILITY, &r.ids).await;
         repo_stats::refresh_quietly(&r.app, repos).await;
+        let until = match &until {
+            Bson::DateTime(d) => format!(" until {}", d.to_chrono().format("%Y-%m-%d")),
+            _ => String::new(),
+        };
         Ok(format!(
-            "{} set to {}.",
+            "{} set to {}{until}.",
             plural(n, "vulnerability was", "vulnerabilities were"),
             state.replace('_', " ")
         ))
@@ -477,9 +543,21 @@ pub fn vulnerability_actions() -> Vec<AdminAction> {
             "Mark selected as false positives",
             "false_positive",
         ),
+        vuln_state_until(
+            "accept_risk_30",
+            "Accept the risk of selected for 30 days",
+            "accepted_risk",
+            Some(30),
+        ),
+        vuln_state_until(
+            "accept_risk_90",
+            "Accept the risk of selected for 90 days",
+            "accepted_risk",
+            Some(90),
+        ),
         vuln_state(
             "mark_accepted_risk",
-            "Accept the risk of selected",
+            "Accept the risk of selected for good",
             "accepted_risk",
         ),
         vuln_state(
@@ -494,5 +572,6 @@ pub fn vulnerability_actions() -> Vec<AdminAction> {
         VULNERABILITY,
         ("vulnerability was", "vulnerabilities were"),
     ))
+    .chain([super::issues::action(VULNERABILITY)])
     .collect()
 }

@@ -7,7 +7,9 @@ pub mod dashboard;
 pub mod digest;
 pub mod github;
 pub mod ignore;
+pub mod issues;
 pub mod mcp;
+pub mod metrics;
 pub mod models;
 pub mod notify;
 pub mod repo_actions;
@@ -18,6 +20,7 @@ pub mod sources;
 pub mod tasks;
 pub mod triage;
 pub mod views;
+pub mod webhooks;
 
 use std::sync::Arc;
 
@@ -38,6 +41,7 @@ pub fn install(b: &mut AppBuilder) {
     tasks::register(&mut b.tasks);
     sources::register(&mut b.tasks);
     triage::register(&mut b.tasks);
+    issues::register(&mut b.tasks);
     repo_stats::register(&mut b.tasks);
     digest::register(&mut b.tasks);
     b.template("dashboard.html", include_str!("templates/dashboard.html"));
