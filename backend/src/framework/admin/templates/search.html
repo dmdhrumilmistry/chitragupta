@@ -8,9 +8,28 @@
   <p class="muted">{{ total }} result{{ total|pluralize }} for “{{ q }}”.</p>
   <div class="grid-cards">
   {% for g in groups %}
-    <section class="card">
+    <section class="card search-group">
       <h2>{{ g.name }} <span class="count">{{ g.count }}</span></h2>
+      {% if g.actions %}
+      <form method="post" action="{{ g.list_url }}" class="bulk" data-bulk>
+        <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
+        <input type="hidden" name="next" value="{{ next }}">
+        <ul class="hits selectable">
+          <li class="all"><label><input type="checkbox" data-bulk-all aria-label="Select all {{ g.name|lower }} shown"> Select all shown</label></li>
+          {% for h in g.hits %}<li><input type="checkbox" name="_selected_action" value="{{ h.id }}" id="hit-{{ g.key }}-{{ h.id }}" aria-label="Select {{ h.label }}"><a href="{{ h.url }}">{{ h.label }}</a></li>{% endfor %}
+        </ul>
+        <div class="bulk-bar">
+          <select name="action" aria-label="Action for selected {{ g.name|lower }}" required>
+            <option value="">Action for selected…</option>
+            {% for a in g.actions %}<option value="{{ a.name }}">{{ a.label }}</option>{% endfor %}
+          </select>
+          <button type="submit">Apply</button>
+          <span class="small" data-bulk-count aria-live="polite"></span>
+        </div>
+      </form>
+      {% else %}
       <ul class="hits">{% for h in g.hits %}<li><a href="{{ h.url }}">{{ h.label }}</a></li>{% endfor %}</ul>
+      {% endif %}
       {% if g.count > g.hits|length %}<p><a href="{{ g.more_url }}">All {{ g.count }} {{ g.name|lower }} ›</a></p>{% endif %}
     </section>
   {% else %}

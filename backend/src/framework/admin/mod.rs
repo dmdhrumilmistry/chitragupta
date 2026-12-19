@@ -193,6 +193,9 @@ async fn history(
         .await)
 }
 
+/// Hits shown per model on the search page.
+const SEARCH_HITS: i64 = 10;
+
 #[derive(serde::Deserialize)]
 struct SearchQuery {
     q: Option<String>,
@@ -234,20 +237,32 @@ async fn search(
                 .find(
                     filter,
                     FindOptions {
-                        limit: Some(5),
+                        limit: Some(SEARCH_HITS),
                         ..Default::default()
                     },
                 )
                 .await
                 .unwrap_or_default();
             let q_enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+            // Bulk actions the user may run here (deleting stays on the
+            // change list, behind its confirmation page).
+            let actions: Vec<Value> = meta
+                .admin
+                .actions
+                .iter()
+                .filter(|a| ctx.can(meta, a.permission))
+                .map(|a| json!({"name": a.name, "label": a.label}))
+                .collect();
             groups.push(json!({
                 "name": capitalize(&meta.verbose_name_plural),
+                "key": meta.label.replace('.', "-"),
                 "count": count,
+                "list_url": list_url(meta),
                 "more_url": format!("{}?q={q_enc}", list_url(meta)),
+                "actions": actions,
                 "hits": hits.iter().filter_map(|d| {
                     let id = d.get_object_id("_id").ok()?;
-                    Some(json!({"label": meta.str_of(d), "url": change_url(meta, &id)}))
+                    Some(json!({"id": id.to_hex(), "label": meta.str_of(d), "url": change_url(meta, &id)}))
                 }).collect::<Vec<_>>(),
             }));
         }
@@ -256,6 +271,7 @@ async fn search(
         .render(
             "search.html",
             json!({"title": "Search", "heading": "Search", "q": q, "groups": groups, "total": total,
+                   "next": format!("/admin/search/?q={}", url::form_urlencoded::byte_serialize(q.as_bytes()).collect::<String>()),
                    "breadcrumbs": [{"label": "Search", "url": null}]}),
         )
         .await)
@@ -1725,10 +1741,17 @@ async fn changelist_action(
     let form = Form::parse(&body);
     ctx.check_csrf(&headers, &form)?;
     let action = form.get("action").unwrap_or_default();
+    // Pages that run actions elsewhere (search) send people back to them;
+    // only admin paths are followed.
+    let back = form
+        .get("next")
+        .filter(|n| n.starts_with("/admin/") && safe_next(Some(n)) == *n)
+        .map(str::to_string)
+        .unwrap_or_else(|| list_url(&meta));
     let custom = meta.admin.actions.iter().find(|a| a.name == action);
     if action != "delete_selected" && custom.is_none() {
         ctx.message("warning", "No action selected.").await;
-        return Ok(Redirect::to(&list_url(&meta)).into_response());
+        return Ok(Redirect::to(&back).into_response());
     }
     let permission = custom.map_or("delete", |a| a.permission);
     if !ctx.can(&meta, permission) {
@@ -1741,7 +1764,7 @@ async fn changelist_action(
             "Items must be selected in order to perform actions on them. No items have been changed.",
         )
         .await;
-        return Ok(Redirect::to(&list_url(&meta)).into_response());
+        return Ok(Redirect::to(&back).into_response());
     }
     if let Some(a) = custom {
         let req = ActionRequest {
@@ -1764,7 +1787,7 @@ async fn changelist_action(
                     .await;
             }
         }
-        return Ok(Redirect::to(&list_url(&meta)).into_response());
+        return Ok(Redirect::to(&back).into_response());
     }
     let objects = Objects::new(app.clone(), meta.clone());
     if meta.label == auth::USER {

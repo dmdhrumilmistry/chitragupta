@@ -351,6 +351,12 @@ ol.oldest .age { color: var(--danger); font-weight: 600; white-space: nowrap; }
 ul.hits { list-style: none; margin: 0 0 .5rem; padding: 0; }
 ul.hits li { padding: .35rem 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
 ul.hits li:first-child { border-top: 0; }
+ul.hits.selectable li { display: flex; gap: .55rem; align-items: flex-start; }
+ul.hits.selectable li > input { margin-top: .2rem; flex: none; }
+ul.hits.selectable li.all { color: var(--muted); font-size: .85rem; }
+ul.hits.selectable li.all label { display: flex; gap: .55rem; align-items: center; }
+.bulk-bar { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; padding-top: .6rem; border-top: 1px solid var(--border); margin-bottom: .5rem; }
+.bulk-bar select { flex: 1 1 12rem; min-width: 0; }
 
 /* User permissions */
 .perm-layout { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 0 1.25rem; }

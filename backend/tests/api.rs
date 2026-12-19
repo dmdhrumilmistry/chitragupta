@@ -2415,3 +2415,96 @@ async fn staff_user(t: &TestApp, name: &str) -> chitragupta::framework::auth::Us
 fn urlencode(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
+
+#[tokio::test]
+async fn bulk_triage_from_search() {
+    let t = TestApp::new("bulksearch").await;
+    let (cookie, csrf) = staff_cookie(
+        &t,
+        "triager",
+        &[
+            "core.view_secretscanresult",
+            "core.change_secretscanresult",
+            "core.view_vulnerability",
+        ],
+    )
+    .await;
+    let page = |url: &str| {
+        Request::get(url)
+            .header(header::HOST, "localhost")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let secrets = t.app.objects(SECRET_SCAN_RESULT).unwrap();
+    let mut ids = vec![];
+    for p in ["svc/payments/.env", "svc/payments/key.pem"] {
+        ids.push(
+            secrets
+                .create(doc! {"file_path": p, "secret_type": "aws-access-key", "secret_value": "v"})
+                .await
+                .unwrap()
+                .get_object_id("_id")
+                .unwrap(),
+        );
+    }
+    t.app
+        .objects(VULNERABILITY)
+        .unwrap()
+        .create(doc! {"source": "dependabot", "external_id": "1", "title": "payments lib flaw", "severity": "high", "state": "open"})
+        .await
+        .unwrap();
+
+    let (s, _, body) = t.request(page("/admin/search/?q=payments")).await;
+    assert_eq!(s, 200);
+    let html = unescape(&body);
+    // Secrets can be triaged here; vulnerabilities are read-only for this user.
+    assert!(
+        html.contains("action=\"/admin/core/secretscanresult/\""),
+        "{html}"
+    );
+    assert!(html.contains("value=\"mark_false_positive\""));
+    assert!(!html.contains("action=\"/admin/core/vulnerability/\""));
+    assert!(!html.contains("value=\"delete_selected\""));
+    assert!(html.contains(&format!("value=\"{}\"", ids[0].to_hex())));
+
+    let form = format!(
+        "csrfmiddlewaretoken={csrf}&action=mark_false_positive&_selected_action={}&_selected_action={}&next={}",
+        ids[0].to_hex(),
+        ids[1].to_hex(),
+        urlencode("/admin/search/?q=payments")
+    );
+    let (s, h, _) = t
+        .request(admin_post("/admin/core/secretscanresult/", &cookie, form))
+        .await;
+    assert_eq!(s, 303);
+    assert_eq!(
+        h.get(header::LOCATION).unwrap(),
+        "/admin/search/?q=payments"
+    );
+    for id in &ids {
+        assert!(
+            secrets
+                .get(*id)
+                .await
+                .unwrap()
+                .unwrap()
+                .get_bool("is_false_positive")
+                .unwrap()
+        );
+    }
+    // Elsewhere than the admin, `next` is ignored.
+    let form = format!(
+        "csrfmiddlewaretoken={csrf}&action=reopen&_selected_action={}&next={}",
+        ids[0].to_hex(),
+        urlencode("https://evil.example/")
+    );
+    let (_, h, _) = t
+        .request(admin_post("/admin/core/secretscanresult/", &cookie, form))
+        .await;
+    assert_eq!(
+        h.get(header::LOCATION).unwrap(),
+        "/admin/core/secretscanresult/"
+    );
+    t.finish().await;
+}
