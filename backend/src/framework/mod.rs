@@ -13,6 +13,7 @@ pub mod mail;
 pub mod middleware;
 pub mod notes;
 pub mod orm;
+pub mod saved_views;
 pub mod server;
 pub mod signals;
 pub mod tasks;

@@ -6,6 +6,7 @@
 
 mod forms;
 mod notes;
+mod saved_views;
 mod two_factor;
 mod users;
 
@@ -74,6 +75,10 @@ pub fn templates_with(
         ("login_2fa.html", include_str!("templates/login_2fa.html")),
         ("two_factor.html", include_str!("templates/two_factor.html")),
         (
+            "saved_views.html",
+            include_str!("templates/saved_views.html"),
+        ),
+        (
             "task_detail.html",
             include_str!("templates/task_detail.html"),
         ),
@@ -115,6 +120,12 @@ pub fn routes() -> Router<App> {
         .route("/admin/static/admin.css", get(stylesheet))
         .route("/admin/static/admin.js", get(script))
         .route("/admin/tasks/", get(tasks_page).post(run_task))
+        .route(
+            saved_views::PATH,
+            get(saved_views::page).post(saved_views::save),
+        )
+        .route("/admin/saved_views/{id}/delete/", post(saved_views::delete))
+        .route("/admin/saved_views/{id}/pin/", post(saved_views::pin))
         .route("/admin/tasks/{id}/", get(task_detail))
         .route(
             "/admin/{app}/{model}/",
@@ -748,6 +759,8 @@ async fn index(State(app): State<App>, headers: HeaderMap) -> AdminResult {
         .map(|(name, models)| json!({"name": app_name(name), "models": models}))
         .collect();
     let my_work = my_work(&app, &ctx).await;
+    let pinned = crate::framework::saved_views::for_user(&app, &ctx.user, true).await;
+    let pinned = crate::framework::saved_views::with_counts(&app, &ctx.user, &pinned).await;
     let (recent, _) = app.queue.recent(0, 8).await.unwrap_or_default();
     let pending = app.queue.pending().await.unwrap_or(0);
     let actions: Vec<Value> = audit::recent(&app, &visible, None, 10)
@@ -759,7 +772,7 @@ async fn index(State(app): State<App>, headers: HeaderMap) -> AdminResult {
         .render(
             "index.html",
             json!({"title": "Site administration", "heading": "Site administration", "apps": apps,
-                   "recent_tasks": recent, "recent_actions": actions, "my_work": my_work, "queue": {"pending": pending, "memory": app.queue.is_memory()}}),
+                   "recent_tasks": recent, "recent_actions": actions, "my_work": my_work, "saved_views": pinned, "queue": {"pending": pending, "memory": app.queue.is_memory()}}),
         )
         .await)
 }
@@ -1058,7 +1071,7 @@ fn date_range(
     })
 }
 
-async fn changelist_filter(
+pub(crate) async fn changelist_filter(
     app: &App,
     meta: &Arc<ModelMeta>,
     params: &[(String, String)],
@@ -1594,6 +1607,13 @@ async fn changelist(
                 "can_delete": ctx.can(&meta, "delete"),
                 "actions": actions,
                 "export_url": format!("{}export/{}", list_url(&meta), qs(&params, &[("p", None)])),
+                "view_model": &meta.label,
+                "view_query": crate::framework::saved_views::clean_query(
+                    &meta,
+                    &url::form_urlencoded::Serializer::new(String::new())
+                        .extend_pairs(params.iter())
+                        .finish(),
+                ),
                 "clear_filters_url": filtered.then(|| {
                     let keep: Vec<(String, String)> = params
                         .iter()

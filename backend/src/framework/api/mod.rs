@@ -4,6 +4,7 @@
 //! permissions and DRF-style responses.
 
 pub mod openapi;
+pub mod saved_views;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -867,6 +868,16 @@ pub fn model_routes(prefix: &str) -> axum::Router<App> {
     let item = get(retrieve).put(update).patch(update).delete(destroy);
     axum::Router::new()
         .route(&format!("{prefix}/"), get(root))
+        .route(
+            &format!("{prefix}/views/"),
+            get(saved_views::list).post(saved_views::create),
+        )
+        .route(
+            &format!("{prefix}/views/{{id}}/"),
+            get(saved_views::retrieve)
+                .patch(saved_views::update)
+                .delete(saved_views::destroy),
+        )
         .route(&format!("{prefix}/{{route}}/export/"), get(export))
         .route(&format!("{prefix}/{{route}}/"), collection.clone())
         .route(&format!("{prefix}/{{route}}"), collection)

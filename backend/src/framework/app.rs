@@ -81,6 +81,7 @@ impl AppBuilder {
         super::audit::install(&mut b);
         super::notes::install(&mut b);
         super::mail::install(&mut b);
+        super::saved_views::install(&mut b);
         b
     }
 
