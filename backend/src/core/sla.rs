@@ -84,7 +84,8 @@ fn due_expr(app: &App, model: &str) -> Document {
 }
 
 /// The `closed_at` expression: when a finding stopped being open (kept once
-/// set; a rotation or triage time when known, else now), null while open.
+/// set; a rotation or triage time when known, else its last change, else
+/// now), null while open.
 fn closed_expr(model: &str) -> Document {
     let when: Vec<Bson> = if model == SECRET_SCAN_RESULT {
         vec![
@@ -94,7 +95,12 @@ fn closed_expr(model: &str) -> Document {
             "$$NOW".into(),
         ]
     } else {
-        vec!["$closed_at".into(), "$triaged_at".into(), "$$NOW".into()]
+        vec![
+            "$closed_at".into(),
+            "$triaged_at".into(),
+            "$updated_at".into(),
+            "$$NOW".into(),
+        ]
     };
     doc! {"$cond": [open_expr(model), Bson::Null, {"$ifNull": when}]}
 }

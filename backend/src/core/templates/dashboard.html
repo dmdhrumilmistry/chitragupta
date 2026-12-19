@@ -118,7 +118,7 @@
     <h2>Recent scans</h2>
     <table class="bars">
       {% for r in repositories.recent_scans %}
-      <tr><th scope="row"><a href="/admin/core/repo/{{ r.id }}/change/">{{ r.name }}</a></th><td class="num">{{ r.scanned_at }} UTC</td><td class="num">{{ r.open_secrets }} open{% if r.live_secrets %} <span class="flag">{{ r.live_secrets }} live</span>{% endif %}</td></tr>
+      <tr><th scope="row"><a href="/admin/core/repo/{{ r.id }}/change/">{{ r.name }}</a></th><td class="num when">{{ r.scanned_at|replace("-", "‑") }} UTC</td><td class="num">{{ r.open_secrets }} open{% if r.live_secrets %} <span class="flag">{{ r.live_secrets }} live</span>{% endif %}</td></tr>
       {% else %}<tr><td class="empty">No scans yet.</td></tr>{% endfor %}
     </table>
     <p class="small"><a href="/admin/core/repo/?o=-last_scanned_at">All repositories by last scan ›</a> · <a href="/admin/core/repo/?o=-live_secrets">by live secrets ›</a></p>
