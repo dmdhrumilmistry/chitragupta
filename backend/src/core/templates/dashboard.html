@@ -118,10 +118,47 @@
     <h2>Recent scans</h2>
     <table class="bars">
       {% for r in repositories.recent_scans %}
-      <tr><th scope="row"><a href="/admin/core/repo/{{ r.id }}/change/">{{ r.name }}</a></th><td class="num">{{ r.scanned_at }} UTC</td><td class="num">{{ r.open_secrets }} open{% if r.live_secrets %} <span class="flag">{{ r.live_secrets }} live</span>{% endif %}</td></tr>
+      <tr><th scope="row"><a href="/admin/core/repo/{{ r.id }}/change/">{{ r.name }}</a></th><td class="num when">{{ r.scanned_at|replace("-", "‑") }} UTC</td><td class="num">{{ r.open_secrets }} open{% if r.live_secrets %} <span class="flag">{{ r.live_secrets }} live</span>{% endif %}</td></tr>
       {% else %}<tr><td class="empty">No scans yet.</td></tr>{% endfor %}
     </table>
     <p class="small"><a href="/admin/core/repo/?o=-last_scanned_at">All repositories by last scan ›</a> · <a href="/admin/core/repo/?o=-live_secrets">by live secrets ›</a></p>
+  </section>
+  <section class="module panel wide">
+    <h2>Opened vs. closed, weekly</h2>
+    <div class="legend" aria-hidden="true"><span class="key opened"></span> Opened <b>{{ flow.opened }}</b><span class="key closed"></span> Closed <b>{{ flow.closed }}</b><span class="muted">over {{ flow.weeks|length }} weeks · secrets and vulnerabilities</span></div>
+    <div class="scale">max {{ flow.max }} a week</div>
+    <div class="pairs" role="img" aria-label="Findings opened and closed per week over the last {{ flow.weeks|length }} weeks: {{ flow.opened }} opened, {{ flow.closed }} closed. A table follows.">
+      {% for w in flow.weeks %}<span class="pair" tabindex="0"><span class="o" style="height: {{ w.opened_pct }}%"></span><span class="c" style="height: {{ w.closed_pct }}%"></span><span class="tip" aria-hidden="true">Week of {{ w.week }}<br>{{ w.opened }} opened · {{ w.closed }} closed</span></span>{% endfor %}
+    </div>
+    <div class="axis"><span>{{ flow.weeks[0].week }}</span><span>this week</span></div>
+    <details><summary>Table</summary>
+    <div class="table-scroll"><table class="flow-table">
+      <thead><tr><th scope="col">Week of</th><th scope="col" class="num">Opened</th><th scope="col" class="num">Closed</th><th scope="col" class="num">Secrets opened / closed</th><th scope="col" class="num">Vulnerabilities opened / closed</th></tr></thead>
+      <tbody>{% for w in flow.weeks|reverse %}<tr><th scope="row">{{ w.week }}</th><td class="num">{{ w.opened }}</td><td class="num">{{ w.closed }}</td><td class="num">{{ w.secrets_opened }} / {{ w.secrets_closed }}</td><td class="num">{{ w.vulnerabilities_opened }} / {{ w.vulnerabilities_closed }}</td></tr>{% endfor %}</tbody>
+    </table></div>
+    </details>
+  </section>
+  <section class="module panel wide">
+    <h2>Time to fix, by person</h2>
+    {% if fix_times %}
+    <div class="table-scroll"><table class="fix-table">
+      <thead><tr><th scope="col">Assignee</th><th scope="col" class="num">Closed in {{ trend.days }} days</th><th scope="col" class="num">Mean days to fix</th><th scope="col" class="num">Open now</th><th scope="col" class="num">Overdue</th></tr></thead>
+      <tbody>
+      {% for p in fix_times %}
+        <tr class="{{ 'unassigned' if not p.id }}">
+          <th scope="row">{{ p.name }}</th>
+          <td class="num">{{ p.closed }}</td>
+          <td class="num">{{ p.mean_days_to_fix if p.mean_days_to_fix is not none else "—" }}</td>
+          <td class="num">{% if p.open %}<a href="/admin/core/secretscanresult/?{{ scope.secrets }}is_rotated=false&amp;is_false_positive=false&amp;{% if p.id %}assignee={{ p.id }}{% else %}assignee__isnull=True{% endif %}" title="Open secrets">{{ p.open }}</a>{% else %}0{% endif %}</td>
+          <td class="num">{% if p.overdue %}<span class="status critical">{{ p.overdue }}</span>{% else %}0{% endif %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+    <p class="small muted">Days from when a finding was found to when it was closed (rotated, fixed or dismissed). “Open now” counts secrets and vulnerabilities; the link opens the secrets.</p>
+    {% else %}
+    <p class="empty">No findings were assigned or closed in this period.</p>
+    {% endif %}
   </section>
   <section class="module panel">
     <h2>New secrets, last {{ trend.days }} days</h2>

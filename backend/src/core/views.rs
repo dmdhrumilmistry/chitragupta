@@ -16,10 +16,19 @@ use crate::framework::auth::Identity;
 
 pub const PREFIX: &str = "/api/core";
 
-/// The core app's routes, under [`PREFIX`].
+/// The core app's routes: the REST API under [`PREFIX`], the overview and
+/// the MCP server (`/mcp`).
 pub fn router() -> axum::Router<App> {
+    api_router().merge(crate::framework::mcp::routes(std::sync::Arc::new(
+        super::mcp::server(),
+    )))
+}
+
+/// The REST API (what MCP tools call).
+pub fn api_router() -> axum::Router<App> {
     let p = PREFIX;
     axum::Router::new()
+        .route(&format!("{p}/detectors/"), get(detectors))
         .route(&format!("{p}/trigger-task/"), post(trigger_task))
         .route(&format!("{p}/trigger-task"), post(trigger_task))
         .route(&format!("{p}/tasks/"), get(task_list))
@@ -27,6 +36,18 @@ pub fn router() -> axum::Router<App> {
         .route(&format!("{p}/schema.json"), get(schema))
         .merge(api::model_routes(p))
         .merge(super::dashboard::routes())
+}
+
+/// `GET /api/core/detectors/`: the secret detectors Kubera loaded, and
+/// which can verify and revoke what they find.
+async fn detectors(State(app): State<App>, identity: Identity) -> ApiResult {
+    if !identity.is_authenticated() {
+        return Err(ApiError::not_authenticated());
+    }
+    let scanner = super::services::scanner(&app)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(Value::Array(scanner.detector_list())).into_response())
 }
 
 fn require_staff(identity: &Identity) -> ApiResult<()> {
@@ -192,6 +213,14 @@ async fn schema(State(app): State<App>) -> Response {
 /// The OpenAPI schema of `/api/core/`.
 pub fn openapi(app: &App) -> Value {
     let mut extra = Map::new();
+    extra.insert(
+        format!("{PREFIX}/detectors/"),
+        json!({"get": {
+            "summary": "The secret detectors in use, and which can verify and revoke",
+            "tags": ["secret scan results"],
+            "responses": {"200": {"description": "[{id, name, platform, severity, verifies, revocable}]"}}
+        }}),
+    );
     extra.insert(
         format!("{PREFIX}/trigger-task/"),
         json!({"post": {

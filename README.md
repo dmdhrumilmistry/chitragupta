@@ -31,6 +31,13 @@ and a task scheduler, on MongoDB and Redis.
   accepted risk, in progress, reopen, re-verify) record who triaged what.
   Every night the open secrets are verified again: a secret that was live and
   is now rejected is closed as rotated, one that has become live is announced.
+- **Revocation**: "Revoke selected with the platform" asks each platform to
+  revoke the chosen secrets, for detectors whose Kubera template knows how
+  without minting a replacement (GitHub tokens, Slack tokens and others;
+  `GET /api/core/detectors/` lists which). Each secret is checked first:
+  live ones are revoked, ones the platform already rejects are closed, and
+  each closed secret gets a note saying so. Failures are logged without the
+  secret.
 - **Notes**: every secret, vulnerability and repository has a notes thread
   on its page (and at `<endpoint>/<id>/notes/` in the API), so the reason
   for a triage decision stays with the finding. Notes need the permission
@@ -61,6 +68,16 @@ and a task scheduler, on MongoDB and Redis.
   admin home shows each user the open findings assigned to them and how
   many are overdue; the overview counts overdue, soon due and unassigned
   findings.
+- **Email to people**: with `EMAIL_URL` set, a person gets an email when a
+  finding is assigned to them by someone else (`NOTIFY_ASSIGNEES`), and
+  every weekday morning each assignee gets one reminder of their overdue
+  findings and those due within `REMINDER_DAYS` (`remind_deadlines`).
+  Emails name the finding, its repository, severity and due date and link
+  to it; they never contain a secret.
+- **Saved views**: "Save view" on any list keeps its filters, search and
+  order under a name. Pinned views show on the admin home page with how
+  many items each holds now; `/admin/saved_views/` lists, pins and deletes
+  them, and the API serves them at `/api/core/views/`.
 - **Repository risk**: every repository carries its counts of live and open
   secrets and of open and critical/high vulnerabilities, so the repository
   list sorts by risk or by last scan. The counts are refreshed after every
@@ -76,7 +93,11 @@ and a task scheduler, on MongoDB and Redis.
   mean days from finding to rotation, how long open secrets have been open
   (under a week, 1 to 4 weeks, 1 to 3 months, over 3 months) and the live
   secrets open longest. Every number links to the list it counts, and a
-  finding links to its line on GitHub. `?repo=<id>` narrows the overview
+  finding links to its line on GitHub. Trends: findings opened and closed
+  each week (with a table view), and per assignee the findings closed in
+  the period, the mean days to fix them, and what is open and overdue now.
+  Findings record when they were closed (`closed_at`), kept up to date
+  with the due dates. `?repo=<id>` narrows the overview
   (and the JSON) to one repository; each repository's page links to its
   own, as do the repository names in the overview.
 - **Users and permissions**: each user has a permissions page
@@ -93,7 +114,8 @@ and a task scheduler, on MongoDB and Redis.
   user may see; superusers read the full log under Log entries.
 - **Search** at `/admin/search/` (and the search box on every page, `/` to
   focus it): one query across every model the user may view, grouped by
-  model with links to the full results.
+  model with links to the full results. Results can be triaged in place:
+  tick them and pick an action for each model, then return to the search.
 - **Exports**: every API list downloads as CSV or JSON at
   `<list>/export/?format=csv|json`, with the list's filters, search,
   ordering and redaction; every admin change list has an "Export CSV" link.
@@ -125,7 +147,11 @@ and a task scheduler, on MongoDB and Redis.
   (expired, in 7 or 30 days, later).
 - **REST API** at `/api/core/`: list, create, retrieve, update and delete for
   every model, with filters, search, ordering, pagination, cached lists and
-  an OpenAPI schema at `/api/core/schema.json`.
+  an OpenAPI schema at `/api/core/schema.json`. The admin's bulk actions run
+  through the API too (`<endpoint>/actions/<name>/` with `{"ids": [...]}`),
+  audited the same way.
+- **MCP server** at `/mcp` (and `chitragupta mcp` on stdio), so assistants
+  and agents can do what people do in the admin; see [MCP](#mcp).
 
 ## How it is built
 
@@ -192,6 +218,7 @@ number of workers can share one Redis queue.
 | `tasks` | Tasks and the schedule |
 | `check` | Configuration, MongoDB, Kubera detectors, GitHub |
 | `openapi` | Print the OpenAPI schema |
+| `mcp --username U` | Serve MCP on stdin/stdout with `U`'s permissions (for a local client) |
 
 ## Tasks
 
@@ -214,9 +241,12 @@ number of workers can share one Redis queue.
 | `refresh_repo_stats` | | 04:00 daily |
 | `update_due_dates` | | 04:30 daily |
 | `send_digest` | `days=7` | 08:00 Mondays |
+| `remind_deadlines` | `days` (default `REMINDER_DAYS`) | 07:00 Monday to Friday |
 
 Change or disable a schedule entry with `SCHEDULE_<ENTRY>=<cron>|off`, for
-example `SCHEDULE_SYNC_DEPENDABOT_ALERTS=off`.
+example `SCHEDULE_SYNC_DEPENDABOT_ALERTS=off`. Days of the week count as in
+standard cron: `0` and `7` are Sunday, `1` is Monday (names such as `MON-FRI`
+work too).
 
 ## REST API
 
@@ -242,11 +272,61 @@ curl -H "Authorization: Token $TOKEN" -o live.csv \
 curl -H "Authorization: Token $TOKEN" http://localhost:8000/api/core/stats/
 ```
 
+```bash
+# Triage in bulk, as the admin's action menu does (audited).
+curl -H "Authorization: Token $TOKEN" -H 'Content-Type: application/json' \
+     -d '{"ids": ["<id>", "<id>"]}' \
+     http://localhost:8000/api/core/secret-scan-results/actions/revoke/
+```
+
 Endpoints: `repo-owners/`, `repos/`, `assets/`, `secret-scan-results/`,
 `vulnerabilities/`, `ignore-rules/` (each with `export/`), `stats/`, `trigger-task/`,
 `<repos|secret-scan-results|vulnerabilities>/<id>/notes/` (GET, or POST
-`{"text": "..."}`),
-`tasks/`, `tasks/<id>/`, `schema.json`.
+`{"text": "..."}`), `<endpoint>/actions/` (GET) and
+`<endpoint>/actions/<name>/` (POST `{"ids": [...]}`), `search/?q=`,
+`views/` and `views/<id>/` (saved views; GET a view for the items it
+shows), `detectors/`, `tasks/`, `tasks/<id>/`, `schema.json`.
+
+## MCP
+
+Chitragupta is also a [Model Context Protocol](https://modelcontextprotocol.io)
+server, so an assistant or agent can find, triage and report on findings.
+Each tool is a request to the REST API made as the user, so permissions,
+validation and the audit log are exactly the API's. Through MCP secret
+values are always masked, superusers included.
+
+Over HTTP (`POST /mcp`, Streamable HTTP with JSON responses), with an API
+token; cookies and passwords are not accepted, and browser origins must be
+in `CSRF_TRUSTED_ORIGINS`:
+
+```bash
+TOKEN=$(chitragupta create-token triage-bot --name mcp)
+claude mcp add --transport http chitragupta https://chitragupta.example.com/mcp \
+  --header "Authorization: Bearer $TOKEN"
+```
+
+Or on stdio, for a client that starts the process (it needs the same
+database settings as the server):
+
+```json
+{"mcpServers": {"chitragupta": {
+  "command": "chitragupta", "args": ["mcp", "--username", "alice"],
+  "env": {"MONGODB_URI": "mongodb://localhost:27017", "DB_NAME": "chitragupta"}
+}}}
+```
+
+| Tool | |
+| --- | --- |
+| `get_overview` | The security overview's numbers (`days`, `repo`) |
+| `list_models` | Models, fields, filters, actions and your permissions |
+| `search` | Search every model you may see |
+| `list_objects`, `get_object` | Lists with filters, search, ordering and pages; one object |
+| `create_object`, `update_object`, `delete_object` | Writes (assign with `update_object`) |
+| `list_actions`, `run_action` | Bulk actions: triage, assign, re-verify, revoke, delete |
+| `list_notes`, `add_note` | Notes on findings |
+| `list_saved_views`, `get_saved_view`, `save_view`, `delete_saved_view` | Saved views and what they show |
+| `list_detectors` | Secret detectors, and which can verify and revoke |
+| `list_task_types`, `run_task`, `list_task_runs`, `get_task_run` | Background tasks |
 
 ## Configuration
 
@@ -273,6 +353,10 @@ all. The main ones:
 | `LOGIN_MAX_FAILURES`, `LOGIN_LOCKOUT_SECONDS` | `5`, `900` | Failed logins (admin or API Basic) before a username is locked, and for how long; `0` turns it off |
 | `REQUIRE_2FA` | `false` | Staff must set up two-factor sign-in; the API takes tokens only |
 | `API_TOKEN_TTL_DAYS` | `90` | Days a new API token works unless another date is chosen; `0`: no expiry |
+| `EMAIL_URL` | | SMTP server for email to people: `smtps://user:pass@host:465`, `smtp://user:pass@host:587?tls=required` or `smtp://host:25`; unset, no email |
+| `EMAIL_FROM` | `Chitragupta <chitragupta@localhost>` | Sender |
+| `NOTIFY_ASSIGNEES` | `true` | Email people when a finding is assigned to them |
+| `REMINDER_DAYS` | `3` | Deadline reminders cover findings due within this many days |
 | `WORKER_CONCURRENCY`, `TASK_TIME_LIMIT` | `4`, `1800` | |
 
 The GitHub App needs read access to *Metadata*, *Contents*, *Members*
@@ -303,4 +387,3 @@ Pick "Custom" on the permissions page to set them one by one.
 
 - More security tools: SAST and DAST.
 - GitLab and Bitbucket sources.
-- Revoking leaked secrets where the platform allows it.

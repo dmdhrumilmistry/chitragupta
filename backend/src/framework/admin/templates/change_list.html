@@ -11,6 +11,17 @@
       {% if q %}<span class="small">{{ count }} result{{ count|pluralize }} (<a href="{{ reset_search_url }}">{{ total }} total</a>)</span>{% endif %}
     </form>
     {% endif %}
+    <details class="saveview">
+      <summary>Save view</summary>
+      <form method="post" action="/admin/saved_views/">
+        <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
+        <input type="hidden" name="model" value="{{ view_model }}">
+        <input type="hidden" name="query" value="{{ view_query }}">
+        <label>Name <input type="text" name="name" maxlength="100" required placeholder="e.g. Live secrets, overdue"></label>
+        <label class="inline"><input type="checkbox" name="pinned" checked> Pin to home</label>
+        <button type="submit">Save</button>
+      </form>
+    </details>
     <form method="post">
       <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
       {% if actions %}
