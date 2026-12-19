@@ -70,6 +70,18 @@ pub struct Settings {
     /// chosen (`API_TOKEN_TTL_DAYS`; `None`: they do not expire).
     pub api_token_ttl: Option<Duration>,
 
+    /// SMTP server for email to people (`EMAIL_URL`); `memory://` keeps
+    /// messages in memory. Unset: no email.
+    pub email_url: Option<String>,
+    /// Sender of email (`EMAIL_FROM`).
+    pub email_from: String,
+    /// Email assignees when a finding is assigned to them
+    /// (`NOTIFY_ASSIGNEES`).
+    pub notify_assignees: bool,
+    /// Deadline reminders cover findings due within this many days
+    /// (`REMINDER_DAYS`).
+    pub reminder_days: u32,
+
     pub github: GitHubSettings,
     pub scan: ScanSettings,
     pub alerts: AlertSettings,
@@ -191,6 +203,8 @@ pub const DEFAULT_SCHEDULE: &[(&str, &str, &str)] = &[
     ("update_due_dates", "update_due_dates", "30 4 * * *"),
     // Mondays at 08:00 UTC.
     ("send_digest", "send_digest", "0 8 * * 1"),
+    // Weekdays at 07:00 UTC.
+    ("remind_deadlines", "remind_deadlines", "0 7 * * 1-5"),
 ];
 
 /// The default `SLA_DAYS`.
@@ -377,6 +391,11 @@ impl Settings {
                 0 => None,
                 d => Some(Duration::from_secs(d * 24 * 3600)),
             },
+            email_url: var(&["EMAIL_URL"]),
+            email_from: var(&["EMAIL_FROM"])
+                .unwrap_or_else(|| "Chitragupta <chitragupta@localhost>".into()),
+            notify_assignees: flag(&["NOTIFY_ASSIGNEES"], true)?,
+            reminder_days: number(&["REMINDER_DAYS"], 3u32)?,
             github: GitHubSettings {
                 api_url: var(&["GITHUB_API_URL"])
                     .unwrap_or_else(|| "https://api.github.com".into())
@@ -461,6 +480,10 @@ impl Settings {
             login_lockout: Duration::from_secs(900),
             require_two_factor: false,
             api_token_ttl: Some(Duration::from_secs(90 * 24 * 3600)),
+            email_url: Some("memory://".into()),
+            email_from: "Chitragupta <chitragupta@localhost>".into(),
+            notify_assignees: true,
+            reminder_days: 3,
             github: GitHubSettings {
                 api_url: "https://api.github.com".into(),
                 ..Default::default()

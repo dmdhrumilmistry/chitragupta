@@ -1199,3 +1199,109 @@ async fn revoke_action_revokes_live_secrets_through_the_api() {
     vendor.verify().await;
     t.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn assignees_get_email_and_deadline_reminders() {
+    use chitragupta::framework::mail::outbox;
+    let t = TestApp::new("notify").await;
+    let lead = t.user("lead", common::password(), true).await;
+    let dev = chitragupta::framework::auth::create_user(
+        &t.app,
+        "dev",
+        "dev@example.test",
+        Some(common::password()),
+        false,
+    )
+    .await
+    .unwrap();
+    let results = t.app.objects(SECRET_SCAN_RESULT).unwrap();
+    let id = results
+        .create(doc! {
+            "file_path": "config/.env", "file_line": 7, "secret_type": "cg-test-token",
+            "secret_value": "cgtest_eeeeeeeeeeeeeeeeeeee", "is_verified": true,
+        })
+        .await
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+
+    // Assigned by someone else through the API: one email.
+    let key = chitragupta::framework::auth::create_token(&t.app, lead.id, "ci")
+        .await
+        .unwrap();
+    let auth = format!("Token {key}");
+    let url = format!("/api/core/secret-scan-results/{}/", id.to_hex());
+    let body = json!({"assignee": dev.id.to_hex()});
+    let (s, v) = t.json(send_json("PATCH", &url, Some(&auth), &body)).await;
+    assert_eq!(s, 200, "{v}");
+    let sent = outbox(&t.app);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].to, "dev@example.test");
+    assert!(
+        sent[0].subject.contains("cg-test-token secret (live)"),
+        "{}",
+        sent[0].subject
+    );
+    assert!(sent[0].body.contains("Location: config/.env:7"));
+    assert!(sent[0].body.contains(&format!(
+        "/admin/core/secretscanresult/{}/change/",
+        id.to_hex()
+    )));
+    assert!(!sent[0].body.contains("cgtest_"), "never the secret");
+
+    // Saving it again does not announce it again.
+    let body = json!({"severity": "critical"});
+    let (s, _) = t.json(send_json("PATCH", &url, Some(&auth), &body)).await;
+    assert_eq!(s, 200);
+    assert_eq!(outbox(&t.app).len(), 1);
+
+    // Taking it yourself sends nothing, and a later save does not either.
+    let (s, v) = t
+        .json(send_json(
+            "POST",
+            "/api/core/secret-scan-results/actions/assign_to_me/",
+            Some(&auth),
+            &json!({"ids": [id.to_hex()]}),
+        ))
+        .await;
+    assert_eq!(s, 200, "{v}");
+    let (s, _) = t
+        .json(send_json(
+            "PATCH",
+            &url,
+            Some(&auth),
+            &json!({"severity": "high"}),
+        ))
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(outbox(&t.app).len(), 1);
+
+    // Reminders: the overdue finding of dev, nothing for the lead (no email).
+    let past = mongodb::bson::DateTime::from_millis(
+        mongodb::bson::DateTime::now().timestamp_millis() - 86_400_000,
+    );
+    results
+        .collection()
+        .update_one(
+            doc! {"_id": id},
+            doc! {"$set": {"assignee_id": dev.id, "due_at": past}},
+        )
+        .await
+        .unwrap();
+    results
+        .create(doc! {
+            "file_path": "b", "secret_type": "cg-test-token", "secret_value": "x",
+            "assignee_id": lead.id, "due_at": past,
+        })
+        .await
+        .unwrap();
+    let out = run(&t, "remind_deadlines", json!({})).await;
+    assert_eq!(out["people"], 1, "{out}");
+    assert_eq!(out["sent"], 1);
+    let sent = outbox(&t.app);
+    let r = sent.last().unwrap();
+    assert_eq!(r.to, "dev@example.test");
+    assert_eq!(r.subject, "[Chitragupta] 1 overdue on your plate");
+    assert!(r.body.contains("OVERDUE: cg-test-token secret"));
+    t.finish().await;
+}

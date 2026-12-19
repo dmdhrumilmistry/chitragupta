@@ -80,6 +80,7 @@ impl AppBuilder {
         super::auth::install(&mut b);
         super::audit::install(&mut b);
         super::notes::install(&mut b);
+        super::mail::install(&mut b);
         b
     }
 

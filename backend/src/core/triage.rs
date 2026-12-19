@@ -236,9 +236,17 @@ async fn assign(r: &ActionRequest, model: &str, mine: bool, what: (&str, &str)) 
         .objects(model)?
         .update_where(
             doc! {"_id": {"$in": r.ids.clone()}},
-            doc! {"assignee_id": assignee},
+            doc! {"assignee_id": assignee.clone()},
         )
         .await?;
+    // Nobody needs an email about assigning themselves.
+    super::notify::mark_notified(
+        &r.app,
+        model,
+        doc! {"_id": {"$in": r.ids.clone()}},
+        assignee.as_object_id(),
+    )
+    .await;
     Ok(format!(
         "{} {}.",
         plural(n, what.0, what.1),

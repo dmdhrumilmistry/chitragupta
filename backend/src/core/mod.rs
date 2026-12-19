@@ -8,6 +8,7 @@ pub mod digest;
 pub mod github;
 pub mod ignore;
 pub mod models;
+pub mod notify;
 pub mod repo_actions;
 pub mod repo_stats;
 pub mod scanner;
@@ -31,6 +32,7 @@ pub fn install(b: &mut AppBuilder) {
     models::register(b);
     ignore::register(b);
     sla::register(b);
+    notify::register(b);
     crate::framework::notes::connect(b);
     tasks::register(&mut b.tasks);
     sources::register(&mut b.tasks);
