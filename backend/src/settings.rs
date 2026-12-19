@@ -63,6 +63,12 @@ pub struct Settings {
     pub login_max_failures: u32,
     /// How long a locked username stays locked.
     pub login_lockout: Duration,
+    /// Staff must set up two-factor sign-in before using the admin, and the
+    /// API takes tokens rather than passwords (`REQUIRE_2FA`).
+    pub require_two_factor: bool,
+    /// API tokens expire this long after they are made, unless a date is
+    /// chosen (`API_TOKEN_TTL_DAYS`; `None`: they do not expire).
+    pub api_token_ttl: Option<Duration>,
 
     pub github: GitHubSettings,
     pub scan: ScanSettings,
@@ -366,6 +372,11 @@ impl Settings {
             )?,
             login_max_failures: number(&["LOGIN_MAX_FAILURES"], 5u32)?,
             login_lockout: Duration::from_secs(number(&["LOGIN_LOCKOUT_SECONDS"], 15 * 60)?),
+            require_two_factor: flag(&["REQUIRE_2FA"], false)?,
+            api_token_ttl: match number(&["API_TOKEN_TTL_DAYS"], 90u64)? {
+                0 => None,
+                d => Some(Duration::from_secs(d * 24 * 3600)),
+            },
             github: GitHubSettings {
                 api_url: var(&["GITHUB_API_URL"])
                     .unwrap_or_else(|| "https://api.github.com".into())
@@ -448,6 +459,8 @@ impl Settings {
             sla_days: parse_sla_days(DEFAULT_SLA_DAYS).unwrap(),
             login_max_failures: 5,
             login_lockout: Duration::from_secs(900),
+            require_two_factor: false,
+            api_token_ttl: Some(Duration::from_secs(90 * 24 * 3600)),
             github: GitHubSettings {
                 api_url: "https://api.github.com".into(),
                 ..Default::default()

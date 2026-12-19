@@ -99,6 +99,9 @@ pub struct Field {
     /// A date in the future that work is due by: the admin filters it by
     /// overdue and upcoming instead of by how long ago.
     pub deadline: bool,
+    /// A deadline after which the object stops working (an expiry date):
+    /// filtered and marked as expired rather than overdue.
+    pub expiry: bool,
 }
 
 pub type Validator = fn(&Bson) -> Result<(), String>;
@@ -137,7 +140,15 @@ impl Field {
             help_text: "",
             validators: Vec::new(),
             deadline: false,
+            expiry: false,
         }
+    }
+
+    /// See [`Field::expiry`](Self#structfield.expiry).
+    pub fn expiry(mut self) -> Self {
+        self.expiry = true;
+        self.deadline = true;
+        self
     }
 
     /// See [`Field::deadline`](Self#structfield.deadline).
@@ -294,6 +305,8 @@ pub struct AdminOptions {
     /// (`state__in=open,in_progress`): the home page counts the open ones
     /// assigned to each user (models with an `assignee` user field).
     pub open_query: &'static str,
+    /// Objects carry notes (see `framework::notes`).
+    pub notes: bool,
 }
 
 /// What an admin action receives.

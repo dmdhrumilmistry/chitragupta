@@ -33,6 +33,8 @@
       <div class="menu">
         <p class="who">Signed in as <strong>{{ user.username }}</strong>{% if user.is_superuser %}<span class="pill">superuser</span>{% endif %}</p>
         <a href="/admin/password_change/">Change password</a>
+        <a href="/admin/two_factor/">Two-factor sign-in <span class="pill">{{ "on" if user.otp_enabled else "off" }}</span></a>
+        {% if user.tokens %}<a href="/admin/framework/apitoken/">API tokens</a>{% endif %}
         <form method="post" action="/admin/logout/">
           <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
           <button type="submit" class="link">Log out</button>

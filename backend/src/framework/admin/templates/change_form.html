@@ -36,4 +36,33 @@
   </div>
   {% endif %}
 </form>
+{% if notes %}
+<section class="module notes" id="notes" aria-labelledby="notes-h">
+  <h2 id="notes-h">Notes{% if notes.list %} <span class="pill">{{ notes.list|length }}</span>{% endif %}</h2>
+  {% if notes.list %}
+  <ol class="note-list">
+    {% for n in notes.list %}
+    <li class="note" id="note-{{ n.id }}">
+      <div class="note-head"><span class="avatar" aria-hidden="true">{{ (n.author or "?")[:1]|upper }}</span>
+        <strong>{{ n.author or "deleted user" }}</strong> <time datetime="{{ n.created_at }}">{{ n.created }}</time>
+        {% if n.delete_url %}<form method="post" action="{{ n.delete_url }}" class="inline note-del">
+          <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
+          <button type="submit" class="link" aria-label="Delete this note">Delete</button></form>{% endif %}
+      </div>
+      <p class="note-text">{{ n.text }}</p>
+    </li>
+    {% endfor %}
+  </ol>
+  {% else %}<p class="help">No notes yet.{% if notes.can_add %} Record why a finding was triaged as it was, or who is fixing it.{% endif %}</p>{% endif %}
+  {% if notes.can_add %}
+  <form method="post" action="{{ notes.url }}" class="note-form">
+    <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
+    <label for="id_note" class="sr-only">Add a note</label>
+    <textarea name="text" id="id_note" rows="3" maxlength="{{ notes.max }}" placeholder="Add a note…" required></textarea>
+    <div class="note-actions"><span class="help">Everyone who can see this page can read notes. Don’t paste secrets.</span>
+      <input type="submit" value="Add note" class="default"></div>
+  </form>
+  {% endif %}
+</section>
+{% endif %}
 {% endblock %}

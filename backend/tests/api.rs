@@ -2026,3 +2026,227 @@ async fn repeated_failed_logins_lock_the_username() {
     );
     t.finish().await;
 }
+
+#[tokio::test]
+async fn notes_on_findings() {
+    let t = TestApp::new("notes").await;
+    let root = t.user("root", password(), true).await;
+    let root_session = chitragupta::framework::auth::session::create(&t.app, root.id)
+        .await
+        .unwrap();
+    let root_cookie = format!(
+        "sessionid={}; csrftoken={}",
+        root_session.key,
+        "b".repeat(32)
+    );
+    let (triager, csrf) = staff_cookie(
+        &t,
+        "triager",
+        &["core.view_secretscanresult", "core.change_secretscanresult"],
+    )
+    .await;
+    let (viewer, _) = staff_cookie(&t, "viewer", &["core.view_secretscanresult"]).await;
+    let page = |url: &str, cookie: &str| {
+        Request::get(url)
+            .header(header::HOST, "localhost")
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let owner = t
+        .app
+        .objects(REPO_OWNER)
+        .unwrap()
+        .create(doc! {"name": "acme", "platform": "github"})
+        .await
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+    let repo = t
+        .app
+        .objects(REPO)
+        .unwrap()
+        .create(doc! {"name": "api", "owner_id": owner,
+        "https_url": "https://github.com/acme/api.git", "ssh_url": "git@github.com:acme/api.git"})
+        .await
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+    let secrets = t.app.objects(SECRET_SCAN_RESULT).unwrap();
+    let id = secrets
+        .create(
+            doc! {"repo_id": repo, "file_path": "config/.env", "secret_type": "aws-access-key",
+            "secret_value": "y", "severity": "high"},
+        )
+        .await
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+    let change = format!("/admin/core/secretscanresult/{}/change/", id.to_hex());
+    let notes_url = format!("/admin/core/secretscanresult/{}/notes/", id.to_hex());
+
+    let (_, _, b) = t.request(page(&change, &triager)).await;
+    let html = unescape(&b);
+    assert!(
+        html.contains("No notes yet.") && html.contains("Add note"),
+        "{html}"
+    );
+    // Viewers read notes but cannot add them.
+    let (_, _, b) = t.request(page(&change, &viewer)).await;
+    assert!(!unescape(&b).contains("Add note"));
+    let (s, _, _) = t
+        .request(admin_post(
+            &notes_url,
+            &viewer,
+            format!("csrfmiddlewaretoken={csrf}&text=hi"),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    let (s, h, _) = t
+        .request(admin_post(
+            &notes_url,
+            &triager,
+            format!("csrfmiddlewaretoken={csrf}&text=Test+fixture%2C+not+a+real+key.%0ASee+<b>README</b>"),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert_eq!(
+        h.get(header::LOCATION).unwrap().to_str().unwrap(),
+        format!("{change}#notes")
+    );
+    let (s, _, _) = t
+        .request(admin_post(
+            &notes_url,
+            &triager,
+            format!("csrfmiddlewaretoken={csrf}&text=+++"),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let (_, _, b) = t.request(page(&change, &triager)).await;
+    let html = unescape(&b);
+    assert!(
+        html.contains("Write something first."),
+        "empty notes are refused"
+    );
+    assert!(
+        html.contains("Test fixture, not a real key.\nSee README"),
+        "{html}"
+    );
+    assert!(!html.contains("<b>README"), "markup is stripped or escaped");
+    assert!(html.contains("<strong>triager</strong>"));
+    assert!(html.contains(">Delete<"), "the author may delete it");
+    let (_, _, b) = t.request(page(&change, &viewer)).await;
+    let html = unescape(&b);
+    assert!(html.contains("Test fixture") && !html.contains(">Delete<"));
+
+    // The API: list and add (the latter needs the change permission).
+    let (s, v) = t
+        .json(get(
+            &format!("/api/core/secret-scan-results/{}/notes/", id.to_hex()),
+            Some(&basic("root", password())),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v.as_array().unwrap().len(), 1);
+    assert_eq!(v[0]["author"], "triager");
+    let url = format!("/api/core/secret-scan-results/{}/notes/", id.to_hex());
+    let (s, v) = t
+        .json(send_json(
+            "POST",
+            &url,
+            Some(&basic("root", password())),
+            &json!({"text": "Rotated by ops."}),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["author"], "root");
+    let (s, v) = t
+        .json(send_json(
+            "POST",
+            &url,
+            Some(&basic("root", password())),
+            &json!({}),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(v["text"][0], "This field is required.");
+    t.user("reader", password(), false).await;
+    let (s, _) = t
+        .json(send_json(
+            "POST",
+            &url,
+            Some(&basic("reader", password())),
+            &json!({"text": "x"}),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = t
+        .json(get(
+            "/api/core/repos/000000000000000000000000/notes/",
+            Some(&basic("root", password())),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (_, v) = t.json(get("/api/core/schema.json", None)).await;
+    assert!(v["paths"]["/api/core/secret-scan-results/{id}/notes/"]["post"].is_object());
+
+    // Only the author (or a superuser) deletes a note; the log records it.
+    let notes = t.app.objects("framework.note").unwrap();
+    let mine = notes
+        .find_one(doc! {"author_name": "triager"})
+        .await
+        .unwrap()
+        .unwrap();
+    let roots = notes
+        .find_one(doc! {"author_name": "root"})
+        .await
+        .unwrap()
+        .unwrap();
+    let del = |n: &mongodb::bson::Document| {
+        format!(
+            "{notes_url}{}/delete/",
+            n.get_object_id("_id").unwrap().to_hex()
+        )
+    };
+    t.request(admin_post(
+        &del(&roots),
+        &triager,
+        format!("csrfmiddlewaretoken={csrf}"),
+    ))
+    .await;
+    assert_eq!(notes.count(doc! {}).await.unwrap(), 2, "not someone else's");
+    t.request(admin_post(
+        &del(&mine),
+        &triager,
+        format!("csrfmiddlewaretoken={csrf}"),
+    ))
+    .await;
+    assert_eq!(notes.count(doc! {}).await.unwrap(), 1);
+    let (_, _, b) = t
+        .request(page(
+            &format!("/admin/core/secretscanresult/{}/history/", id.to_hex()),
+            &root_cookie,
+        ))
+        .await;
+    let html = unescape(&b);
+    assert!(
+        html.contains("Added a note.") && html.contains("Deleted a note by triager."),
+        "{html}"
+    );
+    assert!(
+        !html.contains("Test fixture"),
+        "the log does not copy note text"
+    );
+    // The notes list in the admin.
+    let (s, _, b) = t
+        .request(page("/admin/framework/note/?q=ops", &root_cookie))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(unescape(&b).contains("Rotated by ops."));
+
+    // Deleting the finding deletes its notes.
+    secrets.delete(id).await.unwrap();
+    assert_eq!(notes.count(doc! {}).await.unwrap(), 0);
+    t.finish().await;
+}

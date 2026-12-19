@@ -69,7 +69,13 @@ enum Command {
         username: String,
         #[arg(long, default_value = "cli")]
         name: String,
+        /// Days until it expires (default API_TOKEN_TTL_DAYS; 0: never).
+        #[arg(long)]
+        days: Option<u64>,
     },
+    /// Turn off two-factor sign-in for a user who lost their authenticator
+    /// and recovery codes (and log them out).
+    ResetTwoFactor { username: String },
     /// Run a task now, in this process (or queue it with --queue).
     RunTask {
         task: String,
@@ -272,11 +278,30 @@ async fn main() -> Result<()> {
             auth::session::delete_for_user(&app, u.id, None).await;
             println!("Password changed successfully for user '{}'", u.username);
         }
-        Command::CreateToken { username, name } => {
+        Command::CreateToken {
+            username,
+            name,
+            days,
+        } => {
             let u = find_user(&app, &username).await?;
-            let key = auth::create_token(&app, u.id, &name).await?;
+            let expiry = match days {
+                None => auth::Expiry::Default,
+                Some(0) => auth::Expiry::Never,
+                Some(d) => auth::Expiry::At(mongodb::bson::DateTime::from_millis(
+                    mongodb::bson::DateTime::now().timestamp_millis() + d as i64 * 86_400_000,
+                )),
+            };
+            let key = auth::create_token_until(&app, u.id, &name, expiry).await?;
             eprintln!("Token for {} (shown once; store it now):", u.username);
             println!("{key}");
+        }
+        Command::ResetTwoFactor { username } => {
+            let u = find_user(&app, &username).await?;
+            auth::two_factor::disable(&app, u.id).await?;
+            auth::session::delete_for_user(&app, u.id, None).await;
+            println!(
+                "Two-factor sign-in is off and the user was logged out; they can set it up again after logging in."
+            );
         }
         Command::RunTask {
             task,

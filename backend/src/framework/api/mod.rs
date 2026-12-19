@@ -679,6 +679,64 @@ pub async fn root(
     Ok(Json(Value::Object(o)))
 }
 
+/// `GET <prefix>/<route>/<id>/notes/`: the notes on an object, oldest first.
+pub async fn list_notes(
+    State(app): State<App>,
+    Path((route, id)): Path<(String, String)>,
+    identity: Identity,
+) -> ApiResult {
+    let meta = meta_for(&app, &route)?;
+    if !meta.admin.notes {
+        return Err(ApiError::not_found());
+    }
+    check_permission(&app, &meta, &identity, &Method::GET)?;
+    let oid = parse_id(&id)?;
+    Objects::new(app.clone(), meta.clone())
+        .get(oid)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let list: Vec<Value> = super::notes::for_object(&app, &meta, oid)
+        .await
+        .iter()
+        .map(super::notes::to_json)
+        .collect();
+    Ok(Json(Value::Array(list)).into_response())
+}
+
+/// `POST <prefix>/<route>/<id>/notes/` with `{"text": "..."}`: add a note
+/// (needs the permission to change the object).
+pub async fn add_note(
+    State(app): State<App>,
+    Path((route, id)): Path<(String, String)>,
+    identity: Identity,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    let meta = meta_for(&app, &route)?;
+    if !meta.admin.notes {
+        return Err(ApiError::not_found());
+    }
+    check_permission(&app, &meta, &identity, &Method::PATCH)?;
+    identity.enforce_csrf(&app, &headers)?;
+    require_json(&headers)?;
+    let data = json_object(&body)?;
+    let field_error =
+        |m: String| ApiError::validation(BTreeMap::from([("text".to_string(), vec![m])]));
+    let text = data
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| field_error("This field is required.".into()))?;
+    let user = identity.user().ok_or_else(ApiError::not_authenticated)?;
+    let d = Objects::new(app.clone(), meta.clone())
+        .get(parse_id(&id)?)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let note = super::notes::add(&app, &meta, &d, user, text)
+        .await
+        .map_err(field_error)?;
+    Ok((StatusCode::CREATED, Json(super::notes::to_json(&note))).into_response())
+}
+
 /// Routes for every model with an API route, under `prefix` (`/api/core`).
 pub fn model_routes(prefix: &str) -> axum::Router<App> {
     let collection = get(list).post(create);
@@ -688,6 +746,10 @@ pub fn model_routes(prefix: &str) -> axum::Router<App> {
         .route(&format!("{prefix}/{{route}}/export/"), get(export))
         .route(&format!("{prefix}/{{route}}/"), collection.clone())
         .route(&format!("{prefix}/{{route}}"), collection)
+        .route(
+            &format!("{prefix}/{{route}}/{{id}}/notes/"),
+            get(list_notes).post(add_note),
+        )
         .route(&format!("{prefix}/{{route}}/{{id}}/"), item.clone())
         .route(&format!("{prefix}/{{route}}/{{id}}"), item)
 }

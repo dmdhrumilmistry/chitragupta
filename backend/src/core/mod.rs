@@ -31,6 +31,7 @@ pub fn install(b: &mut AppBuilder) {
     models::register(b);
     ignore::register(b);
     sla::register(b);
+    crate::framework::notes::connect(b);
     tasks::register(&mut b.tasks);
     sources::register(&mut b.tasks);
     triage::register(&mut b.tasks);

@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block content %}
+{% if error %}<p class="errornote">{{ error }}</p>{% endif %}
+{% if codes %}
+<div class="module notice twofactor">
+  <p>{{ codes_text }}</p>
+  <h2>Recovery codes</h2>
+  <pre class="secret codes">{% for c in codes %}{{ c }}
+{% endfor %}</pre>
+  <p class="help">Each code works once, in place of a code from your app, if you lose your phone. Keep them somewhere safe and apart from your phone: they will not be shown again.</p>
+  <p><a href="/admin/" class="button">Done</a></p>
+</div>
+{% elif enabled %}
+<div class="module twofactor">
+  <p><span class="state success">On</span> You sign in with your password and a code from your authenticator app.</p>
+  <p>You have <strong>{{ left }}</strong> recovery code{{ left|pluralize }} left.{% if left <= 3 %} Make new ones before you run out.{% endif %}</p>
+</div>
+<div class="module twofactor">
+  <h2>New recovery codes</h2>
+  <form method="post">
+    <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
+    <input type="hidden" name="action" value="recovery">
+    <div class="form-row"><label for="id_code_r">Code from your app:</label>
+      <input type="text" name="code" id="id_code_r" inputmode="numeric" autocomplete="one-time-code" maxlength="20" required>
+      <div class="help">Your old recovery codes stop working.</div></div>
+    <div class="submit-row"><input type="submit" value="Make new recovery codes"></div>
+  </form>
+</div>
+{% if not required %}
+<div class="module twofactor">
+  <h2>Turn off</h2>
+  <form method="post">
+    <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
+    <input type="hidden" name="action" value="disable">
+    <div class="form-row"><label for="id_password">Your password:</label>
+      <input type="password" name="password" id="id_password" autocomplete="current-password" required></div>
+    <div class="form-row"><label for="id_code_d">Code from your app, or a recovery code:</label>
+      <input type="text" name="code" id="id_code_d" autocomplete="one-time-code" maxlength="20" required></div>
+    <div class="submit-row"><input type="submit" value="Turn off two-factor sign-in" class="deletelink"></div>
+  </form>
+</div>
+{% endif %}
+{% else %}
+<div class="module twofactor">
+  {% if required %}<p class="errornote">Two-factor sign-in is required here. Set it up to continue.</p>{% endif %}
+  <p>With two-factor sign-in, a stolen password is not enough: logging in also needs a code from an authenticator app on your phone (such as Google Authenticator, Microsoft Authenticator, 1Password or Authy).</p>
+  <div class="tf-setup">
+    <div class="qr" aria-label="QR code to scan with your authenticator app">{{ qr|safe }}</div>
+    <ol>
+      <li>In your authenticator app, add an account and scan this QR code.
+        <div class="help">Can’t scan it? Enter this key instead (time-based):</div>
+        <code class="tf-key">{{ secret }}</code></li>
+      <li>
+        <form method="post">
+          <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
+          <input type="hidden" name="action" value="enable">
+          <div class="form-row"><label for="id_code">Enter the 6-digit code the app shows:</label>
+            <input type="text" name="code" id="id_code" inputmode="numeric" autocomplete="one-time-code" maxlength="8" autofocus required></div>
+          <div class="submit-row"><input type="submit" value="Turn on" class="default"></div>
+        </form>
+      </li>
+    </ol>
+  </div>
+</div>
+{% endif %}
+{% endblock %}

@@ -171,6 +171,7 @@ pub fn register(b: &mut AppBuilder) {
                 list_per_page: 100,
                 actions: super::repo_actions::actions(),
                 links: Some(super::repo_actions::repo_links),
+                notes: true,
                 ..Default::default()
             })
             .api(ApiOptions {
@@ -339,6 +340,7 @@ pub fn register(b: &mut AppBuilder) {
                 actions: super::triage::secret_actions(),
                 links: Some(secret_links),
                 open_query: "is_rotated=false&is_false_positive=false",
+                notes: true,
                 ..Default::default()
             })
             .api(ApiOptions {
@@ -472,6 +474,7 @@ pub fn register(b: &mut AppBuilder) {
                 list_per_page: 100,
                 actions: super::triage::vulnerability_actions(),
                 open_query: "state__in=open,in_progress",
+                notes: true,
                 ..Default::default()
             })
             .api(ApiOptions {
