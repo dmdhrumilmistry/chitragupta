@@ -98,6 +98,27 @@ impl Scanner {
             })
     }
 
+    /// Every loaded detector: id, name, platform, severity, and whether it
+    /// can verify and revoke credentials.
+    pub fn detector_list(&self) -> Vec<serde_json::Value> {
+        let mut v: Vec<serde_json::Value> = self
+            .templates
+            .values()
+            .map(|t| {
+                serde_json::json!({
+                    "id": t.id,
+                    "name": t.name,
+                    "platform": t.platform,
+                    "severity": t.severity.to_string(),
+                    "verifies": t.verify.is_some(),
+                    "revocable": self.can_revoke(&t.id),
+                })
+            })
+            .collect();
+        v.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        v
+    }
+
     /// Detectors whose credentials [`can_revoke`](Self::can_revoke).
     pub fn revocable(&self) -> Vec<String> {
         let mut ids: Vec<String> = self

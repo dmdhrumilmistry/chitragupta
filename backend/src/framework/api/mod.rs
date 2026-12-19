@@ -258,7 +258,7 @@ pub async fn export(
             [("format".to_string(), vec!["Use csv or json.".to_string()])].into(),
         ));
     }
-    let reveal = identity.is_superuser();
+    let reveal = identity.reveals_secrets();
     let filter = list_filter(&app, &meta, &params).await?;
     let sort = ordering(&meta, &params).unwrap_or_else(|| {
         let mut d = Objects::new(app.clone(), meta.clone()).default_sort();
@@ -406,7 +406,7 @@ pub async fn list(
 ) -> ApiResult {
     let meta = meta_for(&app, &route)?;
     check_permission(&app, &meta, &identity, &Method::GET)?;
-    let reveal = identity.is_superuser();
+    let reveal = identity.reveals_secrets();
     let page_size = last(&params, "page_size")
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|n| *n > 0)
@@ -504,7 +504,7 @@ pub async fn retrieve(
         .get(parse_id(&id)?)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    let v = serialize(&app, &meta, &[d], identity.is_superuser()).await?;
+    let v = serialize(&app, &meta, &[d], identity.reveals_secrets()).await?;
     Ok(Json(v.into_iter().next().unwrap()).into_response())
 }
 
@@ -572,7 +572,7 @@ pub async fn create(
         )
         .await;
     }
-    let v = serialize(&app, &meta, &[d], identity.is_superuser()).await?;
+    let v = serialize(&app, &meta, &[d], identity.reveals_secrets()).await?;
     Ok((StatusCode::CREATED, Json(v.into_iter().next().unwrap())).into_response())
 }
 
@@ -595,7 +595,7 @@ pub async fn update(
     // Non-superusers only ever see secrets masked: a masked value sent back
     // (a fetched object saved again) must not replace the real one. Their
     // updates leave sensitive fields as they are.
-    let keep_secrets = !identity.is_superuser() && meta.fields.iter().any(|f| f.sensitive);
+    let keep_secrets = !identity.reveals_secrets() && meta.fields.iter().any(|f| f.sensitive);
     let inputs: BTreeMap<String, Input> = data
         .iter()
         .filter(|(k, _)| !keep_secrets || !meta.field_named(k).is_some_and(|f| f.sensitive))
@@ -626,7 +626,7 @@ pub async fn update(
         format!("{note} (API)"),
     )
     .await;
-    let v = serialize(&app, &meta, &[d], identity.is_superuser()).await?;
+    let v = serialize(&app, &meta, &[d], identity.reveals_secrets()).await?;
     Ok(Json(v.into_iter().next().unwrap()).into_response())
 }
 
@@ -736,6 +736,75 @@ pub async fn add_note(
         .await
         .map_err(field_error)?;
     Ok((StatusCode::CREATED, Json(super::notes::to_json(&note))).into_response())
+}
+
+/// `GET <prefix>/search/?q=...&limit=5`: search every model the caller may
+/// see, with each model's admin search fields (the admin's site search).
+pub async fn search(
+    State(app): State<App>,
+    identity: Identity,
+    Query(params): Query<Vec<(String, String)>>,
+) -> ApiResult {
+    if !identity.is_authenticated() {
+        return Err(ApiError::not_authenticated());
+    }
+    let q: String = last(&params, "q")
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(200)
+        .collect();
+    if q.is_empty() {
+        return Err(ApiError::validation(BTreeMap::from([(
+            "q".to_string(),
+            vec!["This field is required.".to_string()],
+        )])));
+    }
+    let limit = last(&params, "limit")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(5)
+        .clamp(1, 50);
+    let mut groups = Vec::new();
+    let mut total = 0;
+    for meta in app.registry.all() {
+        let Some(route) = meta.api.route else {
+            continue;
+        };
+        if meta.admin.search_fields.is_empty()
+            || !(identity.has_perm(&meta.perm("view")) || identity.has_perm(&meta.perm("change")))
+        {
+            continue;
+        }
+        let Ok(filter) =
+            super::admin::changelist_filter(&app, meta, &[("q".into(), q.clone())]).await
+        else {
+            continue;
+        };
+        let objects = Objects::new(app.clone(), meta.clone());
+        let count = objects.count(filter.clone()).await?;
+        if count == 0 {
+            continue;
+        }
+        total += count;
+        let docs = objects
+            .find(
+                filter,
+                FindOptions {
+                    limit: Some(limit),
+                    sort: (!meta.ordering.is_empty())
+                        .then(|| query::sort_doc(meta, &meta.ordering)),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        groups.push(json!({
+            "model": route,
+            "name": meta.verbose_name_plural,
+            "count": count,
+            "results": serialize(&app, meta, &docs, identity.reveals_secrets()).await?,
+        }));
+    }
+    Ok(Json(json!({"q": q, "count": total, "groups": groups})).into_response())
 }
 
 /// `GET <prefix>/<route>/actions/`: the bulk actions of a model (the
@@ -878,6 +947,7 @@ pub fn model_routes(prefix: &str) -> axum::Router<App> {
                 .patch(saved_views::update)
                 .delete(saved_views::destroy),
         )
+        .route(&format!("{prefix}/search/"), get(search))
         .route(&format!("{prefix}/{{route}}/export/"), get(export))
         .route(&format!("{prefix}/{{route}}/"), collection.clone())
         .route(&format!("{prefix}/{{route}}"), collection)

@@ -7,6 +7,7 @@ pub mod dashboard;
 pub mod digest;
 pub mod github;
 pub mod ignore;
+pub mod mcp;
 pub mod models;
 pub mod notify;
 pub mod repo_actions;
