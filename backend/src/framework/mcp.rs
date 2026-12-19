@@ -318,7 +318,7 @@ impl Server {
                 super::middleware::MAX_BODY,
             ))
             .with_state(app.clone());
-        let res = router.oneshot(req).await.map_err(|e| e.to_string())?;
+        let Ok(res) = router.oneshot(req).await;
         let status = res.status();
         let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
             .await
