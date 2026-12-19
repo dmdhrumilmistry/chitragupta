@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use crate::framework::app::App;
 use crate::framework::orm::meta::{Field, FieldKind, ModelMeta};
 
-fn field_schema(app: &App, f: &Field, expanded: bool) -> Value {
+pub(crate) fn field_schema(app: &App, f: &Field, expanded: bool) -> Value {
     let mut s = match &f.kind {
         FieldKind::ObjectId => {
             json!({"type": "string", "readOnly": true, "pattern": "^[0-9a-f]{24}$"})
@@ -172,6 +172,70 @@ pub fn schema(app: &App, prefix: &str, extra_paths: Map<String, Value>) -> Value
         }
     }
     paths.extend(extra_paths);
+    let view = json!({"type": "object", "properties": {
+        "id": {"type": "string"}, "name": {"type": "string"}, "model": {"type": "string"},
+        "model_name": {"type": "string"}, "query": {"type": "string"}, "url": {"type": "string"},
+        "pinned": {"type": "boolean"}, "count": {"type": "integer", "nullable": true}}});
+    let view_id =
+        json!([{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}]);
+    paths.insert(
+        format!("{prefix}/search/"),
+        json!({"get": {"operationId": "search", "tags": ["search"], "summary": "Search every model you may see",
+            "parameters": [
+                {"name": "q", "in": "query", "required": true, "schema": {"type": "string", "maxLength": 200}},
+                {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 50, "default": 5}}],
+            "responses": {"200": {"description": "Matches grouped by model: {q, count, groups: [{model, name, count, results}]}."}}}}),
+    );
+    paths.insert(
+        format!("{prefix}/views/"),
+        json!({
+            "get": {"operationId": "list_saved_views", "tags": ["saved views"], "summary": "Your saved views with live counts",
+                    "responses": {"200": {"description": "", "content": {"application/json": {"schema": {"type": "array", "items": view}}}}}},
+            "post": {"operationId": "save_view", "tags": ["saved views"], "summary": "Save a view (a view of the same name is replaced)",
+                     "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["name", "model"], "properties": {
+                         "name": {"type": "string", "maxLength": 100}, "model": {"type": "string", "description": "A label or an API route."},
+                         "query": {"type": "string", "description": "The admin list's query string."}, "pinned": {"type": "boolean", "default": true}}}}}},
+                     "responses": {"201": {"description": "", "content": {"application/json": {"schema": view}}}}}
+        }),
+    );
+    paths.insert(
+        format!("{prefix}/views/{{id}}/"),
+        json!({
+            "get": {"operationId": "get_saved_view", "tags": ["saved views"], "parameters": view_id, "summary": "A view and the objects it shows now (`?limit=`, default 25)",
+                    "responses": {"200": {"description": "The view, with `results`."}}},
+            "patch": {"operationId": "pin_saved_view", "tags": ["saved views"], "parameters": view_id,
+                      "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["pinned"], "properties": {"pinned": {"type": "boolean"}}}}}},
+                      "responses": {"200": {"description": "", "content": {"application/json": {"schema": view}}}}},
+            "delete": {"operationId": "delete_saved_view", "tags": ["saved views"], "parameters": view_id, "responses": {"204": {"description": ""}}}
+        }),
+    );
+    for m in &models {
+        let (Some(route), false) = (m.api.route, m.admin.actions.is_empty()) else {
+            continue;
+        };
+        let tag = m.verbose_name_plural.clone();
+        let names: Vec<&str> = m
+            .admin
+            .actions
+            .iter()
+            .map(|a| a.name)
+            .chain(["delete_selected"])
+            .collect();
+        paths.insert(
+            format!("{prefix}/{route}/actions/"),
+            json!({"get": {"operationId": format!("list_{}_actions", m.model_name), "tags": [tag],
+                "responses": {"200": {"description": "The bulk actions: [{name, label, permission, allowed}]."}}}}),
+        );
+        paths.insert(
+            format!("{prefix}/{route}/actions/{{name}}/"),
+            json!({"post": {"operationId": format!("run_{}_action", m.model_name), "tags": [tag],
+                "summary": "Run a bulk action on objects (audited)",
+                "parameters": [{"name": "name", "in": "path", "required": true, "schema": {"type": "string", "enum": names}}],
+                "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["ids"], "properties": {
+                    "ids": {"type": "array", "minItems": 1, "maxItems": 1000, "items": {"type": "string"}}}}}}},
+                "responses": {"200": {"description": "{action, count, message}"}}}}),
+        );
+    }
     json!({
         "openapi": "3.0.3",
         "info": {"title": "Chitragupta API", "version": env!("CARGO_PKG_VERSION")},

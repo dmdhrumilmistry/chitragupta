@@ -81,6 +81,29 @@
     }
     boxes().forEach((c) => c.addEventListener("change", count));
 
+    // Search page: select results per model and apply a bulk action.
+    document.querySelectorAll("form[data-bulk]").forEach((f) => {
+      const items = () => [...f.querySelectorAll("input[name=_selected_action]")];
+      const all = f.querySelector("[data-bulk-all]");
+      const out = f.querySelector("[data-bulk-count]");
+      const update = () => {
+        const n = items().filter((c) => c.checked).length;
+        if (out) out.textContent = n ? `${n} selected` : "";
+        if (all) all.checked = n > 0 && n === items().length;
+      };
+      if (all) all.addEventListener("change", () => {
+        items().forEach((c) => (c.checked = all.checked));
+        update();
+      });
+      items().forEach((c) => c.addEventListener("change", update));
+      f.addEventListener("submit", (e) => {
+        if (!items().some((c) => c.checked)) {
+          e.preventDefault();
+          if (out) out.textContent = "Select at least one.";
+        }
+      });
+    });
+
     // Filters start folded on narrow screens, open beside the list on wide ones.
     const filters = document.getElementById("changelist-filter");
     if (filters && window.matchMedia("(max-width: 1023px)").matches) filters.open = false;

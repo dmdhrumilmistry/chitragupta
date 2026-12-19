@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="card savedviews">
+  <p class="small">Views keep a list's filters, search and order. Pinned views show on the home page with how many items they hold now. You can keep up to {{ max }}.</p>
+  {% if views %}
+  <div class="table-scroll"><table class="stack">
+    <thead><tr><th scope="col">Name</th><th scope="col">List</th><th scope="col" class="num">Items</th><th scope="col">Home</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+    <tbody>
+    {% for v in views %}
+      <tr>
+        <th scope="row" data-l="Name"><a href="{{ v.url }}">{{ v.name }}</a></th>
+        <td data-l="List">{{ v.model_name }}</td>
+        <td data-l="Items" class="num">{{ v.count if v.count is not none else "?" }}</td>
+        <td data-l="Home">
+          <form method="post" action="/admin/saved_views/{{ v.id }}/pin/" class="inline">
+            <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
+            <button type="submit" class="link">{{ "Unpin" if v.pinned else "Pin" }}</button>
+          </form>
+        </td>
+        <td data-l="">
+          <form method="post" action="/admin/saved_views/{{ v.id }}/delete/" class="inline">
+            <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
+            <button type="submit" class="link danger" aria-label="Delete {{ v.name }}">Delete</button>
+          </form>
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% else %}
+  <p>No saved views yet. Open a list, filter it, then use “Save view”.</p>
+  {% endif %}
+</section>
+{% endblock %}

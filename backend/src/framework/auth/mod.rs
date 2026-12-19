@@ -499,6 +499,10 @@ pub enum Method {
     Basic,
     Token,
     Session,
+    /// A tool call of the MCP server (itself token-authenticated, or the
+    /// local `chitragupta mcp` process): secrets are never revealed, since
+    /// results go into a model's context.
+    Mcp,
 }
 
 /// Who made the request.
@@ -535,6 +539,31 @@ impl Identity {
 
     pub fn is_superuser(&self) -> bool {
         self.user().is_some_and(|u| u.is_active && u.is_superuser)
+    }
+
+    /// Whether sensitive values (secrets) are shown unmasked: to superusers,
+    /// except through MCP.
+    pub fn reveals_secrets(&self) -> bool {
+        self.is_superuser()
+            && !matches!(
+                self,
+                Identity::User {
+                    method: Method::Mcp,
+                    ..
+                }
+            )
+    }
+
+    /// The same user, as an MCP tool call.
+    pub fn for_mcp(&self) -> Identity {
+        match self {
+            Identity::User { user, .. } => Identity::User {
+                user: user.clone(),
+                method: Method::Mcp,
+                session_key: None,
+            },
+            Identity::Anonymous => Identity::Anonymous,
+        }
     }
 
     pub fn session_key(&self) -> Option<&str> {

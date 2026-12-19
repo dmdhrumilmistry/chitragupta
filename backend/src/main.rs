@@ -94,6 +94,13 @@ enum Command {
     Check,
     /// Print the OpenAPI schema of the REST API.
     Openapi,
+    /// Serve MCP on stdin/stdout as a user, for a local client that starts
+    /// this process (the HTTP server also serves MCP at /mcp, with tokens).
+    Mcp {
+        /// The user whose permissions the tools have.
+        #[arg(long, env = "CHITRAGUPTA_MCP_USER")]
+        username: String,
+    },
 }
 
 fn init_tracing(json: bool) {
@@ -294,6 +301,17 @@ async fn main() -> Result<()> {
             let key = auth::create_token_until(&app, u.id, &name, expiry).await?;
             eprintln!("Token for {} (shown once; store it now):", u.username);
             println!("{key}");
+        }
+        Command::Mcp { username } => {
+            let u = find_user(&app, &username).await?;
+            anyhow::ensure!(u.is_active, "that user is inactive");
+            let identity = auth::Identity::User {
+                user: u,
+                method: auth::Method::Mcp,
+                session_key: None,
+            };
+            let server = std::sync::Arc::new(core::mcp::server());
+            chitragupta::framework::mcp::serve_stdio(app, server, identity).await?;
         }
         Command::ResetTwoFactor { username } => {
             let u = find_user(&app, &username).await?;

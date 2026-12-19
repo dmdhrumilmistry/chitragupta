@@ -144,6 +144,16 @@ async fn page(
             }
         }
     }
+    // Paired bars of the weekly flow, on one scale.
+    let flow_max = s["flow"]["max"].as_u64().unwrap_or(0).max(1);
+    if let Some(Value::Array(weeks)) = s.pointer_mut("/flow/weeks") {
+        for w in weeks.iter_mut() {
+            for k in ["opened", "closed"] {
+                let c = w[k].as_u64().unwrap_or(0);
+                w[format!("{k}_pct")] = json!((c * 100).div_ceil(flow_max));
+            }
+        }
+    }
     let repo_q = repo
         .as_ref()
         .map(|(id, _)| format!("&repo={}", id.to_hex()))
@@ -268,6 +278,187 @@ async fn trend(c: &Collection<Document>, days: u64, scope: &Document) -> Result<
             json!({"date": k, "count": by_day.get(&k).copied().unwrap_or(0)})
         })
         .collect())
+}
+
+/// Monday 00:00 UTC of the week `weeks - 1` weeks before this one.
+fn first_monday(weeks: u64) -> chrono::NaiveDate {
+    use chrono::Datelike;
+    let today = chrono::Utc::now().date_naive();
+    let monday = today - chrono::Days::new(today.weekday().num_days_from_monday() as u64);
+    monday - chrono::Days::new(7 * (weeks - 1))
+}
+
+/// Documents per ISO week (by Monday) of the `field` date since `first`.
+async fn per_week(
+    c: &Collection<Document>,
+    field: &str,
+    first: chrono::NaiveDate,
+    scope: &Document,
+) -> Result<HashMap<String, u64>> {
+    let since = mongodb::bson::DateTime::from_chrono(first.and_hms_opt(0, 0, 0).unwrap().and_utc());
+    let rows = aggregate(
+        c,
+        vec![
+            doc! {"$match": with(doc! {field: {"$gte": since}}, scope)},
+            doc! {"$group": {
+                "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": {
+                    "$dateTrunc": {"date": format!("${field}"), "unit": "week", "startOfWeek": "monday"}
+                }}},
+                "count": {"$sum": 1},
+            }},
+        ],
+    )
+    .await?;
+    Ok(rows.iter().map(|d| (key(d), n(d, "count"))).collect())
+}
+
+/// Findings opened and closed per week, for the last `weeks` weeks (this
+/// one included, zeros kept).
+async fn flow(app: &App, weeks: u64, ss: &Document, vs: &Document) -> Result<Value> {
+    let first = first_monday(weeks);
+    let secrets = app.objects(SECRET_SCAN_RESULT)?.collection();
+    let vulns = app.objects(VULNERABILITY)?.collection();
+    let so = per_week(&secrets, "created_at", first, ss).await?;
+    let sc = per_week(&secrets, "closed_at", first, ss).await?;
+    let vo = per_week(&vulns, "created_at", first, vs).await?;
+    let vc = per_week(&vulns, "closed_at", first, vs).await?;
+    let get = |m: &HashMap<String, u64>, k: &str| m.get(k).copied().unwrap_or(0);
+    let mut rows = Vec::new();
+    let (mut opened, mut closed) = (0, 0);
+    for w in 0..weeks {
+        let k = (first + chrono::Days::new(7 * w))
+            .format("%Y-%m-%d")
+            .to_string();
+        let (o, c) = (get(&so, &k) + get(&vo, &k), get(&sc, &k) + get(&vc, &k));
+        opened += o;
+        closed += c;
+        rows.push(json!({
+            "week": k,
+            "opened": o,
+            "closed": c,
+            "secrets_opened": get(&so, &k),
+            "secrets_closed": get(&sc, &k),
+            "vulnerabilities_opened": get(&vo, &k),
+            "vulnerabilities_closed": get(&vc, &k),
+        }));
+    }
+    let max = rows
+        .iter()
+        .flat_map(|r| [r["opened"].as_u64(), r["closed"].as_u64()])
+        .flatten()
+        .max()
+        .unwrap_or(0);
+    Ok(json!({"weeks": rows, "opened": opened, "closed": closed, "max": max}))
+}
+
+/// Per assignee: findings closed since `since` and their mean days to
+/// close, with what is still open and overdue on their plate.
+async fn fix_times(
+    app: &App,
+    since: mongodb::bson::DateTime,
+    ss: &Document,
+    vs: &Document,
+) -> Result<Vec<Value>> {
+    #[derive(Default)]
+    struct Row {
+        closed: u64,
+        ms: f64,
+        open: u64,
+        overdue: u64,
+    }
+    let mut by: HashMap<Option<ObjectId>, Row> = HashMap::new();
+    let now = mongodb::bson::DateTime::now();
+    for (model, scope) in [(SECRET_SCAN_RESULT, ss), (VULNERABILITY, vs)] {
+        let c = app.objects(model)?.collection();
+        let closed = aggregate(
+            &c,
+            vec![
+                doc! {"$match": with(doc! {"closed_at": {"$gte": since}, "created_at": {"$type": "date"}}, scope)},
+                doc! {"$group": {
+                    "_id": "$assignee_id",
+                    "count": {"$sum": 1},
+                    "ms": {"$sum": {"$max": [0, {"$subtract": ["$closed_at", "$created_at"]}]}},
+                }},
+            ],
+        )
+        .await?;
+        for d in closed {
+            let r = by.entry(d.get_object_id("_id").ok()).or_default();
+            r.closed += n(&d, "count");
+            r.ms += match d.get("ms") {
+                Some(Bson::Double(v)) => *v,
+                Some(Bson::Int64(v)) => *v as f64,
+                Some(Bson::Int32(v)) => *v as f64,
+                _ => 0.0,
+            };
+        }
+        let open = aggregate(
+            &c,
+            vec![
+                doc! {"$match": with(super::notify::open_filter(model), scope)},
+                doc! {"$group": {
+                    "_id": "$assignee_id",
+                    "count": {"$sum": 1},
+                    "overdue": {"$sum": {"$cond": [{"$and": [
+                        {"$eq": [{"$type": "$due_at"}, "date"]},
+                        {"$lt": ["$due_at", now]},
+                    ]}, 1, 0]}},
+                }},
+            ],
+        )
+        .await?;
+        for d in open {
+            let r = by.entry(d.get_object_id("_id").ok()).or_default();
+            r.open += n(&d, "count");
+            r.overdue += n(&d, "overdue");
+        }
+    }
+    let ids: Vec<Bson> = by.keys().flatten().map(|i| Bson::ObjectId(*i)).collect();
+    let names: HashMap<ObjectId, String> = app
+        .db
+        .collection::<Document>("auth_user")
+        .find(doc! {"_id": {"$in": ids}})
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?
+        .into_iter()
+        .filter_map(|u| {
+            Some((
+                u.get_object_id("_id").ok()?,
+                u.get_str("username").ok()?.to_string(),
+            ))
+        })
+        .collect();
+    let mut out: Vec<Value> = by
+        .into_iter()
+        .filter(|(_, r)| r.closed > 0 || r.open > 0)
+        .map(|(id, r)| {
+            let mean = (r.closed > 0)
+                .then(|| (r.ms / r.closed as f64 / 86_400_000.0 * 10.0).round() / 10.0);
+            json!({
+                "id": id.map(|i| i.to_hex()),
+                "name": match id {
+                    Some(i) => names.get(&i).cloned().unwrap_or_else(|| "(deleted user)".into()),
+                    None => "Unassigned".into(),
+                },
+                "closed": r.closed,
+                "mean_days_to_fix": mean,
+                "open": r.open,
+                "overdue": r.overdue,
+            })
+        })
+        .collect();
+    // People first (most closed), the unassigned pile last.
+    out.sort_by(|a, b| {
+        a["id"]
+            .is_null()
+            .cmp(&b["id"].is_null())
+            .then(b["closed"].as_u64().cmp(&a["closed"].as_u64()))
+            .then(b["open"].as_u64().cmp(&a["open"].as_u64()))
+            .then(a["name"].as_str().cmp(&b["name"].as_str()))
+    });
+    out.truncate(25);
+    Ok(out)
 }
 
 /// `owner/name` of repositories, by id.
@@ -556,6 +747,8 @@ pub async fn stats(app: &App, days: u64, repo: Option<ObjectId>) -> Result<Value
             "by_state": breakdown(&vulns, vs.clone(), "state").await?,
             "top_repositories": top_vuln_repos,
         },
+        "flow": flow(app, (days.div_ceil(7)).clamp(8, 52), ss, vs).await?,
+        "fix_times": fix_times(app, since, ss, vs).await?,
         "trend": {
             "days": days,
             "secrets": trend(&secrets, days, ss).await?,

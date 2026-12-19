@@ -32,6 +32,19 @@
       </ul>
     </section>
     {% endif %}
+    <section class="card views-card">
+      <h2>Saved views</h2>
+      {% if saved_views %}
+      <ul class="tasklist views">
+      {% for v in saved_views %}
+        <li><a href="{{ v.url }}"><span class="vname">{{ v.name }}</span><span class="count">{{ v.count if v.count is not none else "?" }}</span></a><div class="meta">{{ v.model_name }}</div></li>
+      {% endfor %}
+      </ul>
+      {% else %}
+      <p class="small">Filter any list, then use “Save view” to pin it here with a live count.</p>
+      {% endif %}
+      <p class="small"><a href="/admin/saved_views/">Manage views ›</a></p>
+    </section>
     {% if admin_links %}
     <section class="card">
       <h2>Reports</h2>

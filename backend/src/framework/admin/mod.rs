@@ -6,6 +6,7 @@
 
 mod forms;
 mod notes;
+mod saved_views;
 mod two_factor;
 mod users;
 
@@ -74,6 +75,10 @@ pub fn templates_with(
         ("login_2fa.html", include_str!("templates/login_2fa.html")),
         ("two_factor.html", include_str!("templates/two_factor.html")),
         (
+            "saved_views.html",
+            include_str!("templates/saved_views.html"),
+        ),
+        (
             "task_detail.html",
             include_str!("templates/task_detail.html"),
         ),
@@ -115,6 +120,12 @@ pub fn routes() -> Router<App> {
         .route("/admin/static/admin.css", get(stylesheet))
         .route("/admin/static/admin.js", get(script))
         .route("/admin/tasks/", get(tasks_page).post(run_task))
+        .route(
+            saved_views::PATH,
+            get(saved_views::page).post(saved_views::save),
+        )
+        .route("/admin/saved_views/{id}/delete/", post(saved_views::delete))
+        .route("/admin/saved_views/{id}/pin/", post(saved_views::pin))
         .route("/admin/tasks/{id}/", get(task_detail))
         .route(
             "/admin/{app}/{model}/",
@@ -182,6 +193,9 @@ async fn history(
         .await)
 }
 
+/// Hits shown per model on the search page.
+const SEARCH_HITS: i64 = 10;
+
 #[derive(serde::Deserialize)]
 struct SearchQuery {
     q: Option<String>,
@@ -223,20 +237,32 @@ async fn search(
                 .find(
                     filter,
                     FindOptions {
-                        limit: Some(5),
+                        limit: Some(SEARCH_HITS),
                         ..Default::default()
                     },
                 )
                 .await
                 .unwrap_or_default();
             let q_enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+            // Bulk actions the user may run here (deleting stays on the
+            // change list, behind its confirmation page).
+            let actions: Vec<Value> = meta
+                .admin
+                .actions
+                .iter()
+                .filter(|a| ctx.can(meta, a.permission))
+                .map(|a| json!({"name": a.name, "label": a.label}))
+                .collect();
             groups.push(json!({
                 "name": capitalize(&meta.verbose_name_plural),
+                "key": meta.label.replace('.', "-"),
                 "count": count,
+                "list_url": list_url(meta),
                 "more_url": format!("{}?q={q_enc}", list_url(meta)),
+                "actions": actions,
                 "hits": hits.iter().filter_map(|d| {
                     let id = d.get_object_id("_id").ok()?;
-                    Some(json!({"label": meta.str_of(d), "url": change_url(meta, &id)}))
+                    Some(json!({"id": id.to_hex(), "label": meta.str_of(d), "url": change_url(meta, &id)}))
                 }).collect::<Vec<_>>(),
             }));
         }
@@ -245,6 +271,7 @@ async fn search(
         .render(
             "search.html",
             json!({"title": "Search", "heading": "Search", "q": q, "groups": groups, "total": total,
+                   "next": format!("/admin/search/?q={}", url::form_urlencoded::byte_serialize(q.as_bytes()).collect::<String>()),
                    "breadcrumbs": [{"label": "Search", "url": null}]}),
         )
         .await)
@@ -748,6 +775,8 @@ async fn index(State(app): State<App>, headers: HeaderMap) -> AdminResult {
         .map(|(name, models)| json!({"name": app_name(name), "models": models}))
         .collect();
     let my_work = my_work(&app, &ctx).await;
+    let pinned = crate::framework::saved_views::for_user(&app, &ctx.user, true).await;
+    let pinned = crate::framework::saved_views::with_counts(&app, &ctx.user, &pinned).await;
     let (recent, _) = app.queue.recent(0, 8).await.unwrap_or_default();
     let pending = app.queue.pending().await.unwrap_or(0);
     let actions: Vec<Value> = audit::recent(&app, &visible, None, 10)
@@ -759,7 +788,7 @@ async fn index(State(app): State<App>, headers: HeaderMap) -> AdminResult {
         .render(
             "index.html",
             json!({"title": "Site administration", "heading": "Site administration", "apps": apps,
-                   "recent_tasks": recent, "recent_actions": actions, "my_work": my_work, "queue": {"pending": pending, "memory": app.queue.is_memory()}}),
+                   "recent_tasks": recent, "recent_actions": actions, "my_work": my_work, "saved_views": pinned, "queue": {"pending": pending, "memory": app.queue.is_memory()}}),
         )
         .await)
 }
@@ -1058,7 +1087,7 @@ fn date_range(
     })
 }
 
-async fn changelist_filter(
+pub(crate) async fn changelist_filter(
     app: &App,
     meta: &Arc<ModelMeta>,
     params: &[(String, String)],
@@ -1594,6 +1623,13 @@ async fn changelist(
                 "can_delete": ctx.can(&meta, "delete"),
                 "actions": actions,
                 "export_url": format!("{}export/{}", list_url(&meta), qs(&params, &[("p", None)])),
+                "view_model": &meta.label,
+                "view_query": crate::framework::saved_views::clean_query(
+                    &meta,
+                    &url::form_urlencoded::Serializer::new(String::new())
+                        .extend_pairs(params.iter())
+                        .finish(),
+                ),
                 "clear_filters_url": filtered.then(|| {
                     let keep: Vec<(String, String)> = params
                         .iter()
@@ -1705,10 +1741,17 @@ async fn changelist_action(
     let form = Form::parse(&body);
     ctx.check_csrf(&headers, &form)?;
     let action = form.get("action").unwrap_or_default();
+    // Pages that run actions elsewhere (search) send people back to them;
+    // only admin paths are followed.
+    let back = form
+        .get("next")
+        .filter(|n| n.starts_with("/admin/") && safe_next(Some(n)) == *n)
+        .map(str::to_string)
+        .unwrap_or_else(|| list_url(&meta));
     let custom = meta.admin.actions.iter().find(|a| a.name == action);
     if action != "delete_selected" && custom.is_none() {
         ctx.message("warning", "No action selected.").await;
-        return Ok(Redirect::to(&list_url(&meta)).into_response());
+        return Ok(Redirect::to(&back).into_response());
     }
     let permission = custom.map_or("delete", |a| a.permission);
     if !ctx.can(&meta, permission) {
@@ -1721,7 +1764,7 @@ async fn changelist_action(
             "Items must be selected in order to perform actions on them. No items have been changed.",
         )
         .await;
-        return Ok(Redirect::to(&list_url(&meta)).into_response());
+        return Ok(Redirect::to(&back).into_response());
     }
     if let Some(a) = custom {
         let req = ActionRequest {
@@ -1744,7 +1787,7 @@ async fn changelist_action(
                     .await;
             }
         }
-        return Ok(Redirect::to(&list_url(&meta)).into_response());
+        return Ok(Redirect::to(&back).into_response());
     }
     let objects = Objects::new(app.clone(), meta.clone());
     if meta.label == auth::USER {

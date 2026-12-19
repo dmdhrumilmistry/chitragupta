@@ -83,6 +83,101 @@ impl Scanner {
         Some(kubera::verify::verify_cached(&self.http, t, parts, None, true).await)
     }
 
+    /// Whether a detector's credentials can be revoked in one click: its
+    /// Kubera template has revocation steps that need no inputs and create
+    /// no replacement credential (rotations that mint new keys stay manual).
+    pub fn can_revoke(&self, detector: &str) -> bool {
+        self.templates
+            .get(detector)
+            .and_then(|t| t.rotate.as_ref())
+            .is_some_and(|r| {
+                !r.steps.is_empty()
+                    && r.outputs.is_empty()
+                    && r.inputs.iter().all(|i| i.default.is_some())
+                    && r.steps.iter().all(|s| s.extract.iter().all(|e| !e.secret))
+            })
+    }
+
+    /// Every loaded detector: id, name, platform, severity, and whether it
+    /// can verify and revoke credentials.
+    pub fn detector_list(&self) -> Vec<serde_json::Value> {
+        let mut v: Vec<serde_json::Value> = self
+            .templates
+            .values()
+            .map(|t| {
+                serde_json::json!({
+                    "id": t.id,
+                    "name": t.name,
+                    "platform": t.platform,
+                    "severity": t.severity.to_string(),
+                    "verifies": t.verify.is_some(),
+                    "revocable": self.can_revoke(&t.id),
+                })
+            })
+            .collect();
+        v.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        v
+    }
+
+    /// Detectors whose credentials [`can_revoke`](Self::can_revoke).
+    pub fn revocable(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .templates
+            .keys()
+            .filter(|id| self.can_revoke(id))
+            .cloned()
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Revoke a credential with its platform's API. The credential is
+    /// verified first: only a live one is revoked. Nothing returned holds
+    /// the secret.
+    pub async fn revoke(
+        &self,
+        detector: &str,
+        parts: &BTreeMap<String, String>,
+    ) -> Result<Revocation> {
+        use kubera::finding::Status;
+        anyhow::ensure!(
+            self.can_revoke(detector),
+            "{detector} credentials cannot be revoked automatically"
+        );
+        let t = self.templates.get(detector).expect("checked above");
+        let v = kubera::verify::verify_cached(&self.http, t, parts, None, false).await;
+        match v.status {
+            Status::Invalid => return Ok(Revocation::AlreadyInvalid),
+            Status::Verified => {}
+            other => return Ok(Revocation::Failed(format!("verification was {other}"))),
+        }
+        // Verified just above, so Kubera need not check again.
+        let report = kubera::rotate::rotate(
+            &self.http,
+            t,
+            parts,
+            &kubera::rotate::Options {
+                execute: true,
+                force: true,
+                inputs: BTreeMap::new(),
+            },
+        )
+        .await?;
+        if report.completed {
+            return Ok(Revocation::Revoked);
+        }
+        let step = report
+            .steps
+            .iter()
+            .find(|s| !s.ok)
+            .map(|s| match s.http_status {
+                Some(code) => format!("step {} answered HTTP {code}", s.name),
+                None => format!("step {} failed", s.name),
+            })
+            .unwrap_or_else(|| "a step did not run".into());
+        Ok(Revocation::Failed(step))
+    }
+
     pub fn detectors(&self) -> usize {
         self.engine.detectors.len()
     }
@@ -149,4 +244,15 @@ pub fn verification_status(f: &Finding) -> Option<Status> {
 
 pub fn is_live(f: &Finding) -> bool {
     verification_status(f) == Some(Status::Verified)
+}
+
+/// What [`Scanner::revoke`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Revocation {
+    /// The platform accepted the revocation.
+    Revoked,
+    /// The platform already rejects the credential; nothing was sent.
+    AlreadyInvalid,
+    /// Not revoked; the reason never quotes the secret.
+    Failed(String),
 }

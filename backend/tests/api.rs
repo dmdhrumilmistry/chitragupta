@@ -2250,3 +2250,408 @@ async fn notes_on_findings() {
     assert_eq!(notes.count(doc! {}).await.unwrap(), 0);
     t.finish().await;
 }
+
+#[tokio::test]
+async fn saved_views_pin_to_home_with_live_counts() {
+    let t = TestApp::new("views").await;
+    let (cookie, csrf) = staff_cookie(&t, "triager", &["core.view_secretscanresult"]).await;
+    let page = |url: &str| {
+        Request::get(url)
+            .header(header::HOST, "localhost")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let secrets = t.app.objects(SECRET_SCAN_RESULT).unwrap();
+    for (live, path) in [(true, "a"), (true, "b"), (false, "c")] {
+        secrets
+            .create(doc! {"file_path": path, "secret_type": "aws-access-key", "secret_value": "v", "is_verified": live})
+            .await
+            .unwrap();
+    }
+
+    // The change list offers to save its filters.
+    let (s, _, body) = t
+        .request(page(
+            "/admin/core/secretscanresult/?is_verified__exact=1&p=2",
+        ))
+        .await;
+    assert_eq!(s, 200);
+    let html = unescape(&body);
+    assert!(html.contains("action=\"/admin/saved_views/\""), "save form");
+
+    // Saving keeps only what the list reads.
+    let form = format!(
+        "csrfmiddlewaretoken={csrf}&model=core.secretscanresult&query={}&name=Live+secrets&pinned=on",
+        urlencode("is_verified=True&p=2&next=//evil.example")
+    );
+    let (s, h, _) = t
+        .request(admin_post("/admin/saved_views/", &cookie, form))
+        .await;
+    assert_eq!(s, 303);
+    assert_eq!(
+        h.get(header::LOCATION).unwrap(),
+        "/admin/core/secretscanresult/?is_verified=True"
+    );
+
+    // The home page shows it with its live count.
+    let (_, _, body) = t.request(page("/admin/")).await;
+    let html = unescape(&body);
+    assert!(html.contains("Live secrets"), "{html}");
+    assert!(html.contains("href=\"/admin/core/secretscanresult/?is_verified=True\""));
+    let v = &chitragupta::framework::saved_views::for_user(
+        &t.app,
+        &staff_user(&t, "triager").await,
+        true,
+    )
+    .await[0];
+    let json =
+        chitragupta::framework::saved_views::to_json(&t.app, &staff_user(&t, "triager").await, v)
+            .await
+            .unwrap();
+    assert_eq!(json["count"], 2);
+
+    // A model the user cannot see is refused.
+    let form = format!("csrfmiddlewaretoken={csrf}&model=core.vulnerability&query=&name=Vulns");
+    let (s, _, _) = t
+        .request(admin_post("/admin/saved_views/", &cookie, form))
+        .await;
+    assert_eq!(s, 303);
+    assert_eq!(
+        chitragupta::framework::saved_views::for_user(
+            &t.app,
+            &staff_user(&t, "triager").await,
+            false
+        )
+        .await
+        .len(),
+        1
+    );
+
+    // Unpin, then delete; another user's id is a 404.
+    let id = json["id"].as_str().unwrap().to_string();
+    let (s, _, _) = t
+        .request(admin_post(
+            &format!("/admin/saved_views/{id}/pin/"),
+            &cookie,
+            format!("csrfmiddlewaretoken={csrf}"),
+        ))
+        .await;
+    assert_eq!(s, 303);
+    let (_, _, body) = t.request(page("/admin/")).await;
+    assert!(!unescape(&body).contains("href=\"/admin/core/secretscanresult/?is_verified=True\""));
+    let (other, _) = staff_cookie(&t, "other", &["core.view_secretscanresult"]).await;
+    let (s, _, _) = t
+        .request(admin_post(
+            &format!("/admin/saved_views/{id}/delete/"),
+            &other,
+            format!("csrfmiddlewaretoken={csrf}"),
+        ))
+        .await;
+    assert_eq!(s, 404);
+    let (_, _, body) = t.request(page("/admin/saved_views/")).await;
+    assert!(unescape(&body).contains("Live secrets"));
+
+    // The same views over the API, with the objects they show.
+    let u = staff_user(&t, "triager").await;
+    let key = chitragupta::framework::auth::create_token(&t.app, u.id, "ci")
+        .await
+        .unwrap();
+    let auth = format!("Token {key}");
+    let (s, v) = t
+        .json(send_json(
+            "POST",
+            "/api/core/views/",
+            Some(&auth),
+            &json!({"name": "Not live", "model": "secret-scan-results", "query": "is_verified=False"}),
+        ))
+        .await;
+    assert_eq!(s, 201, "{v}");
+    assert_eq!(v["count"], 1);
+    let (s, v) = t
+        .json(get(
+            &format!("/api/core/views/{}/", v["id"].as_str().unwrap()),
+            Some(&auth),
+        ))
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["results"].as_array().unwrap().len(), 1);
+    assert_eq!(v["results"][0]["file_path"], "c");
+    assert_ne!(v["results"][0]["secret_value"], "v", "redacted");
+    let (s, v) = t.json(get("/api/core/views/", Some(&auth))).await;
+    assert_eq!(s, 200);
+    assert_eq!(v.as_array().unwrap().len(), 2);
+    let (s, v) = t
+        .json(send_json(
+            "POST",
+            "/api/core/views/",
+            Some(&auth),
+            &json!({"name": "Bad", "model": "secret-scan-results", "query": "is_verified__range=nonsense"}),
+        ))
+        .await;
+    assert_eq!(s, 400);
+    assert!(v["query"].is_array(), "{v}");
+    let (s, _) = t
+        .json(send_json(
+            "DELETE",
+            &format!("/api/core/views/{id}/"),
+            Some(&auth),
+            &json!({}),
+        ))
+        .await;
+    assert_eq!(s, 204);
+    t.finish().await;
+}
+
+async fn staff_user(t: &TestApp, name: &str) -> chitragupta::framework::auth::User {
+    use chitragupta::framework::orm::Model;
+    chitragupta::framework::auth::User::objects(&t.app)
+        .find_one(doc! {"username": name})
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn urlencode(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+#[tokio::test]
+async fn bulk_triage_from_search() {
+    let t = TestApp::new("bulksearch").await;
+    let (cookie, csrf) = staff_cookie(
+        &t,
+        "triager",
+        &[
+            "core.view_secretscanresult",
+            "core.change_secretscanresult",
+            "core.view_vulnerability",
+        ],
+    )
+    .await;
+    let page = |url: &str| {
+        Request::get(url)
+            .header(header::HOST, "localhost")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let secrets = t.app.objects(SECRET_SCAN_RESULT).unwrap();
+    let mut ids = vec![];
+    for p in ["svc/payments/.env", "svc/payments/key.pem"] {
+        ids.push(
+            secrets
+                .create(doc! {"file_path": p, "secret_type": "aws-access-key", "secret_value": "v"})
+                .await
+                .unwrap()
+                .get_object_id("_id")
+                .unwrap(),
+        );
+    }
+    t.app
+        .objects(VULNERABILITY)
+        .unwrap()
+        .create(doc! {"source": "dependabot", "external_id": "1", "title": "payments lib flaw", "severity": "high", "state": "open"})
+        .await
+        .unwrap();
+
+    let (s, _, body) = t.request(page("/admin/search/?q=payments")).await;
+    assert_eq!(s, 200);
+    let html = unescape(&body);
+    // Secrets can be triaged here; vulnerabilities are read-only for this user.
+    assert!(
+        html.contains("action=\"/admin/core/secretscanresult/\""),
+        "{html}"
+    );
+    assert!(html.contains("value=\"mark_false_positive\""));
+    assert!(!html.contains("action=\"/admin/core/vulnerability/\""));
+    assert!(!html.contains("value=\"delete_selected\""));
+    assert!(html.contains(&format!("value=\"{}\"", ids[0].to_hex())));
+
+    let form = format!(
+        "csrfmiddlewaretoken={csrf}&action=mark_false_positive&_selected_action={}&_selected_action={}&next={}",
+        ids[0].to_hex(),
+        ids[1].to_hex(),
+        urlencode("/admin/search/?q=payments")
+    );
+    let (s, h, _) = t
+        .request(admin_post("/admin/core/secretscanresult/", &cookie, form))
+        .await;
+    assert_eq!(s, 303);
+    assert_eq!(
+        h.get(header::LOCATION).unwrap(),
+        "/admin/search/?q=payments"
+    );
+    for id in &ids {
+        assert!(
+            secrets
+                .get(*id)
+                .await
+                .unwrap()
+                .unwrap()
+                .get_bool("is_false_positive")
+                .unwrap()
+        );
+    }
+    // Elsewhere than the admin, `next` is ignored.
+    let form = format!(
+        "csrfmiddlewaretoken={csrf}&action=reopen&_selected_action={}&next={}",
+        ids[0].to_hex(),
+        urlencode("https://evil.example/")
+    );
+    let (_, h, _) = t
+        .request(admin_post("/admin/core/secretscanresult/", &cookie, form))
+        .await;
+    assert_eq!(
+        h.get(header::LOCATION).unwrap(),
+        "/admin/core/secretscanresult/"
+    );
+    t.finish().await;
+}
+
+#[tokio::test]
+async fn weekly_flow_and_time_to_fix() {
+    let t = TestApp::new("trends").await;
+    let root = t.user("root", password(), true).await;
+    let dev = t.user("dev", password(), false).await;
+    let key = chitragupta::framework::auth::create_token(&t.app, root.id, "ci")
+        .await
+        .unwrap();
+    let auth = format!("Token {key}");
+    let secrets = t.app.objects(SECRET_SCAN_RESULT).unwrap();
+    let days_ago = |d: i64| {
+        mongodb::bson::DateTime::from_millis(
+            mongodb::bson::DateTime::now().timestamp_millis() - d * 86_400_000,
+        )
+    };
+    // Found ten days ago, assigned to dev, rotated two days ago: 8 days to fix.
+    let fixed = secrets
+        .create(
+            doc! {"file_path": "a", "secret_type": "x", "secret_value": "v", "assignee_id": dev.id},
+        )
+        .await
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+    secrets
+        .collection()
+        .update_one(
+            doc! {"_id": fixed},
+            doc! {"$set": {"created_at": days_ago(10)}},
+        )
+        .await
+        .unwrap();
+    let rotated = days_ago(2);
+    secrets
+        .update(fixed, doc! {"is_rotated": true, "rotated_at": rotated})
+        .await
+        .unwrap();
+    let d = secrets.get(fixed).await.unwrap().unwrap();
+    assert_eq!(
+        d.get_datetime("closed_at").unwrap(),
+        &rotated,
+        "rotation time kept"
+    );
+    // Still open, assigned to dev and overdue; and one unassigned.
+    let open = secrets
+        .create(
+            doc! {"file_path": "b", "secret_type": "x", "secret_value": "v", "assignee_id": dev.id},
+        )
+        .await
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+    secrets
+        .collection()
+        .update_one(doc! {"_id": open}, doc! {"$set": {"due_at": days_ago(1)}})
+        .await
+        .unwrap();
+    assert!(
+        secrets
+            .get(open)
+            .await
+            .unwrap()
+            .unwrap()
+            .get("closed_at")
+            .unwrap()
+            .as_null()
+            .is_some()
+    );
+    secrets
+        .create(doc! {"file_path": "c", "secret_type": "x", "secret_value": "v"})
+        .await
+        .unwrap();
+    // A vulnerability dismissed now: closed now.
+    let vulns = t.app.objects(VULNERABILITY).unwrap();
+    let v = vulns
+        .create(doc! {"source": "manual", "external_id": "1", "title": "t", "severity": "low", "state": "open"})
+        .await
+        .unwrap()
+        .get_object_id("_id")
+        .unwrap();
+    vulns
+        .update(v, doc! {"state": "accepted_risk"})
+        .await
+        .unwrap();
+    assert!(
+        vulns
+            .get(v)
+            .await
+            .unwrap()
+            .unwrap()
+            .get_datetime("closed_at")
+            .is_ok()
+    );
+    // Reopened: open again.
+    vulns.update(v, doc! {"state": "open"}).await.unwrap();
+    assert!(
+        vulns
+            .get(v)
+            .await
+            .unwrap()
+            .unwrap()
+            .get("closed_at")
+            .unwrap()
+            .as_null()
+            .is_some()
+    );
+    vulns.update(v, doc! {"state": "fixed"}).await.unwrap();
+
+    let (s, st) = t.json(get("/api/core/stats/?days=30", Some(&auth))).await;
+    assert_eq!(s, 200, "{st}");
+    let flow = &st["flow"];
+    assert_eq!(flow["weeks"].as_array().unwrap().len(), 8);
+    assert_eq!(flow["opened"], 4, "{flow}");
+    assert_eq!(flow["closed"], 2);
+    let this_week = flow["weeks"].as_array().unwrap().last().unwrap();
+    assert_eq!(this_week["vulnerabilities_closed"], 1);
+    let people = st["fix_times"].as_array().unwrap();
+    let devrow = people.iter().find(|p| p["name"] == "dev").unwrap();
+    assert_eq!(devrow["closed"], 1);
+    assert_eq!(devrow["mean_days_to_fix"], 8.0);
+    assert_eq!(devrow["open"], 1);
+    assert_eq!(devrow["overdue"], 1);
+    let last = people.last().unwrap();
+    assert_eq!(last["name"], "Unassigned");
+    assert_eq!(last["open"], 1);
+
+    // The overview renders both.
+    let session = chitragupta::framework::auth::session::create(&t.app, root.id)
+        .await
+        .unwrap();
+    let (s, _, body) = t
+        .request(
+            Request::get("/admin/dashboard/?days=30")
+                .header(header::HOST, "localhost")
+                .header(header::COOKIE, format!("sessionid={}", session.key))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let html = unescape(&body);
+    assert!(html.contains("Opened vs. closed, weekly"));
+    assert!(html.contains("Time to fix, by person"));
+    assert!(html.contains(&format!("assignee={}", dev.id.to_hex())));
+    t.finish().await;
+}

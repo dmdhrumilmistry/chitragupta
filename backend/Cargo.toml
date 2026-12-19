@@ -18,7 +18,7 @@ anyhow = "1"
 thiserror = "2"
 async-trait = "0.1"
 futures = "0.3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "net", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "net", "sync", "io-std", "io-util"] }
 
 # Web
 axum = { version = "0.8", features = ["macros", "form", "query"] }
@@ -60,6 +60,7 @@ ammonia = "4"
 uuid = { version = "1", features = ["v4"] }
 url = "2"
 rpassword = "7"
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls-tls", "rustls-native-certs", "hostname"] }
 
 [dev-dependencies]
 wiremock = "0.6"

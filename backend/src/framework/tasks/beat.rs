@@ -15,11 +15,48 @@ use crate::framework::app::App;
 pub fn parse_cron(expr: &str) -> anyhow::Result<Schedule> {
     let fields = expr.split_whitespace().count();
     let full = match fields {
-        5 => format!("0 {expr}"),
+        5 => {
+            let mut f: Vec<String> = expr.split_whitespace().map(String::from).collect();
+            f[4] = standard_weekdays(&f[4])?;
+            format!("0 {}", f.join(" "))
+        }
         6 | 7 => expr.to_string(),
         _ => anyhow::bail!("`{expr}` is not a cron expression (expected 5 fields)"),
     };
     Schedule::from_str(&full).map_err(|e| anyhow::anyhow!("invalid cron `{expr}`: {e}"))
+}
+
+/// Standard cron numbers weekdays 0-7 from Sunday (0 and 7), the `cron`
+/// crate 1-7 from Sunday: spell numbers as names so `1` means Monday.
+fn standard_weekdays(field: &str) -> anyhow::Result<String> {
+    const NAMES: [&str; 8] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"];
+    let name = |v: &str| -> anyhow::Result<String> {
+        match v.parse::<usize>() {
+            Ok(n) if n < NAMES.len() => Ok(NAMES[n].to_string()),
+            Ok(_) => anyhow::bail!("day of week `{v}` is not 0-7"),
+            Err(_) => Ok(v.to_string()),
+        }
+    };
+    let mut out = Vec::new();
+    for part in field.split(',') {
+        let (days, step) = match part.split_once('/') {
+            Some((d, s)) => (d, Some(s)),
+            None => (part, None),
+        };
+        let mapped = match days.split_once('-') {
+            // `5-7` (Friday to Sunday) cannot wrap in the crate: split it.
+            Some((a, "7")) if step.is_none() && a.parse::<usize>().is_ok() => {
+                format!("{}-SAT,SUN", name(a)?)
+            }
+            Some((a, b)) => format!("{}-{}", name(a)?, name(b)?),
+            None => name(days)?,
+        };
+        out.push(match step {
+            Some(s) => format!("{mapped}/{s}"),
+            None => mapped,
+        });
+    }
+    Ok(out.join(","))
 }
 
 pub struct Entry {
@@ -127,5 +164,38 @@ mod tests {
         for (_, _, c) in crate::settings::DEFAULT_SCHEDULE {
             parse_cron(c).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod weekday_tests {
+    use chrono::{Datelike, Weekday};
+
+    fn next_weekdays(expr: &str, n: usize) -> Vec<Weekday> {
+        let s = super::parse_cron(expr).unwrap();
+        let mut v: Vec<Weekday> = s
+            .upcoming(chrono::Utc)
+            .take(n)
+            .map(|t| t.weekday())
+            .collect();
+        v.sort_by_key(|d| d.num_days_from_monday());
+        v.dedup();
+        v
+    }
+
+    #[test]
+    fn weekdays_count_from_sunday_zero_like_standard_cron() {
+        use Weekday::*;
+        assert_eq!(next_weekdays("0 8 * * 1", 3), vec![Mon]);
+        assert_eq!(next_weekdays("0 8 * * 0", 3), vec![Sun]);
+        assert_eq!(next_weekdays("0 8 * * 7", 3), vec![Sun]);
+        assert_eq!(
+            next_weekdays("0 7 * * 1-5", 10),
+            vec![Mon, Tue, Wed, Thu, Fri]
+        );
+        assert_eq!(next_weekdays("0 7 * * 5-7", 6), vec![Fri, Sat, Sun]);
+        assert_eq!(next_weekdays("0 7 * * MON,3", 4), vec![Mon, Wed]);
+        assert_eq!(next_weekdays("0 7 * * *", 7).len(), 7);
+        assert!(super::parse_cron("0 7 * * 8").is_err());
     }
 }
