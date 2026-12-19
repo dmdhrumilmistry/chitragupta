@@ -605,6 +605,15 @@ verify:
     auth: {{ type: bearer, token: "{{{{ key }}}}" }}
   valid: {{ status: [200] }}
   invalid: {{ status: [401] }}
+rotate:
+  instructions: Revoke it.
+  steps:
+    - name: revoke
+      request:
+        method: POST
+        url: {server}/revoke
+        json: {{ token: "{{{{ key }}}}" }}
+      expect: {{ status: [204] }}
 "#
         ),
     )
@@ -1092,5 +1101,101 @@ async fn weekly_digest_goes_to_the_alert_channels() {
             assert!(body.contains("https://cg.example.com/admin/dashboard/"));
         }
     }
+    t.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoke_action_revokes_live_secrets_through_the_api() {
+    let vendor = MockServer::start().await;
+    let (live, dead) = ("cgtest_cccccccccccccccccccc", "cgtest_dddddddddddddddddddd");
+    Mock::given(method("GET"))
+        .and(path("/whoami"))
+        .and(header("authorization", format!("Bearer {live}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 1})))
+        .mount(&vendor)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/whoami"))
+        .and(header("authorization", format!("Bearer {dead}").as_str()))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&vendor)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/revoke"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&vendor)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let scanner = test_scanner(&vendor.uri(), dir.path());
+    let t = TestApp::with(
+        "revoke",
+        |_| {},
+        |b| {
+            b.extension(chitragupta::core::Services::preset(None, Some(scanner)));
+        },
+    )
+    .await;
+    let results = t.app.objects(SECRET_SCAN_RESULT).unwrap();
+    let make = async |value: &str, kind: &str| {
+        results
+            .create(doc! {
+                "file_path": ".env", "file_line": 3, "secret_type": kind,
+                "secret_value": value, "secret_parts": {"key": value}, "source": "kubera",
+                "is_verified": true,
+            })
+            .await
+            .unwrap()
+            .get_object_id("_id")
+            .unwrap()
+    };
+    let a = make(live, "cg-test-token").await;
+    let b = make(dead, "cg-test-token").await;
+    let c = make(live, "no-such-detector").await;
+
+    let u = t.user("revoker", common::password(), true).await;
+    let key = chitragupta::framework::auth::create_token(&t.app, u.id, "ci")
+        .await
+        .unwrap();
+    let auth = format!("Token {key}");
+    let (s, v) = t
+        .json(get("/api/core/secret-scan-results/actions/", Some(&auth)))
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert!(v.as_array().unwrap().iter().any(|a| a["name"] == "revoke"));
+
+    let body = json!({"ids": [a.to_hex(), b.to_hex(), c.to_hex()]});
+    let (s, v) = t
+        .json(send_json(
+            "POST",
+            "/api/core/secret-scan-results/actions/revoke/",
+            Some(&auth),
+            &body,
+        ))
+        .await;
+    assert_eq!(s, 200, "{v}");
+    let msg = v["message"].as_str().unwrap();
+    assert_eq!(
+        msg,
+        "1 secret revoked, 1 already invalid (closed), 1 not revocable automatically."
+    );
+    assert!(!msg.contains("cgtest_"));
+    let get_doc = async |id| results.get(id).await.unwrap().unwrap();
+    for id in [a, b] {
+        let d = get_doc(id).await;
+        assert!(d.get_bool("is_rotated").unwrap());
+        assert!(!d.get_bool("is_verified").unwrap());
+        assert_eq!(d.get_str("triaged_by").unwrap(), "revoker");
+    }
+    assert!(!get_doc(c).await.get_bool("is_rotated").unwrap_or(false));
+    let notes = t
+        .app
+        .db
+        .collection::<Document>("framework_note")
+        .count_documents(doc! {"object_id": a.to_hex()})
+        .await
+        .unwrap();
+    assert_eq!(notes, 1);
+    vendor.verify().await;
     t.finish().await;
 }

@@ -737,6 +737,130 @@ pub async fn add_note(
     Ok((StatusCode::CREATED, Json(super::notes::to_json(&note))).into_response())
 }
 
+/// `GET <prefix>/<route>/actions/`: the bulk actions of a model (the
+/// admin's actions, such as triage), with the permission each needs and
+/// whether the caller has it.
+pub async fn list_actions(
+    State(app): State<App>,
+    Path(route): Path<String>,
+    identity: Identity,
+) -> ApiResult {
+    let meta = meta_for(&app, &route)?;
+    check_permission(&app, &meta, &identity, &Method::GET)?;
+    let mut list: Vec<Value> = meta
+        .admin
+        .actions
+        .iter()
+        .map(|a| {
+            json!({"name": a.name, "label": a.label, "permission": meta.perm(a.permission),
+                   "allowed": identity.has_perm(&meta.perm(a.permission))})
+        })
+        .collect();
+    list.push(json!({"name": "delete_selected", "label": format!("Delete selected {}", meta.verbose_name_plural),
+                     "permission": meta.perm("delete"), "allowed": identity.has_perm(&meta.perm("delete"))}));
+    Ok(Json(Value::Array(list)).into_response())
+}
+
+/// `POST <prefix>/<route>/actions/<name>/` with `{"ids": [...]}`: run a
+/// bulk action on objects, as the admin's action menu does (audited the
+/// same way).
+pub async fn run_action(
+    State(app): State<App>,
+    Path((route, name)): Path<(String, String)>,
+    identity: Identity,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    let meta = meta_for(&app, &route)?;
+    if !identity.is_authenticated() {
+        return Err(ApiError::not_authenticated());
+    }
+    identity.enforce_csrf(&app, &headers)?;
+    require_json(&headers)?;
+    let custom = meta.admin.actions.iter().find(|a| a.name == name);
+    if custom.is_none() && name != "delete_selected" {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("No action \"{name}\" on {}.", meta.verbose_name_plural),
+        ));
+    }
+    let permission = custom.map_or("delete", |a| a.permission);
+    if !identity.has_perm(&meta.perm(permission)) {
+        return Err(ApiError::forbidden());
+    }
+    let data = json_object(&body)?;
+    let ids: Vec<ObjectId> = match data.get("ids") {
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| v.as_str().and_then(|s| ObjectId::parse_str(s).ok()))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                ApiError::validation(BTreeMap::from([(
+                    "ids".to_string(),
+                    vec!["Every id must be an object id string.".to_string()],
+                )]))
+            })?,
+        _ => {
+            return Err(ApiError::validation(BTreeMap::from([(
+                "ids".to_string(),
+                vec!["A list of ids is required.".to_string()],
+            )])));
+        }
+    };
+    if ids.is_empty() || ids.len() > 1000 {
+        return Err(ApiError::validation(BTreeMap::from([(
+            "ids".to_string(),
+            vec!["Give between 1 and 1000 ids.".to_string()],
+        )])));
+    }
+    let objects = Objects::new(app.clone(), meta.clone());
+    let targets = objects.all(doc! {"_id": {"$in": ids.clone()}}).await?;
+    let username = actor(&identity);
+    match custom {
+        Some(a) => {
+            let req = super::orm::meta::ActionRequest {
+                app: app.clone(),
+                ids: targets
+                    .iter()
+                    .filter_map(|d| d.get_object_id("_id").ok())
+                    .collect(),
+                username: username.clone(),
+            };
+            match (a.run)(req).await {
+                Ok(msg) => {
+                    audit::record_many(&app, &username, &meta, &targets, a.name, &msg).await;
+                    Ok(
+                        Json(json!({"action": a.name, "count": targets.len(), "message": msg}))
+                            .into_response(),
+                    )
+                }
+                Err(e) => Err(ApiError::new(StatusCode::BAD_REQUEST, format!("{e}"))),
+            }
+        }
+        None => {
+            let n = objects
+                .delete_where(doc! {"_id": {"$in": ids}})
+                .await
+                .map_err(|e| match e {
+                    OrmError::Protected(m) => ApiError::new(StatusCode::CONFLICT, m),
+                    e => e.into(),
+                })?;
+            audit::record_many(
+                &app,
+                &username,
+                &meta,
+                &targets,
+                audit::DELETE,
+                "Deleted through the API.",
+            )
+            .await;
+            Ok(Json(json!({"action": "delete_selected", "count": n,
+                           "message": format!("Deleted {n} {}.", if n == 1 { &meta.verbose_name } else { &meta.verbose_name_plural })}))
+            .into_response())
+        }
+    }
+}
+
 /// Routes for every model with an API route, under `prefix` (`/api/core`).
 pub fn model_routes(prefix: &str) -> axum::Router<App> {
     let collection = get(list).post(create);
@@ -746,6 +870,11 @@ pub fn model_routes(prefix: &str) -> axum::Router<App> {
         .route(&format!("{prefix}/{{route}}/export/"), get(export))
         .route(&format!("{prefix}/{{route}}/"), collection.clone())
         .route(&format!("{prefix}/{{route}}"), collection)
+        .route(&format!("{prefix}/{{route}}/actions/"), get(list_actions))
+        .route(
+            &format!("{prefix}/{{route}}/actions/{{name}}/"),
+            axum::routing::post(run_action),
+        )
         .route(
             &format!("{prefix}/{{route}}/{{id}}/notes/"),
             get(list_notes).post(add_note),

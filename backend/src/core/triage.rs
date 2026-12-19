@@ -290,6 +290,94 @@ async fn set_secrets(r: &ActionRequest, set: Document, done: &str) -> Result<Str
     ))
 }
 
+/// Revoke the selected secrets with their platforms, where the Kubera
+/// template knows how, and close the ones the platform no longer accepts.
+/// Messages and notes never carry a secret value.
+async fn revoke(r: &ActionRequest) -> Result<String> {
+    let scanner = services::scanner(&r.app).await?;
+    let model = r.app.model(SECRET_SCAN_RESULT)?;
+    let results = r.app.objects(SECRET_SCAN_RESULT)?;
+    let docs = results
+        .find(doc! {"_id": {"$in": r.ids.clone()}}, Default::default())
+        .await?;
+    use crate::framework::orm::Model as _;
+    let user = crate::framework::auth::User::objects(&r.app)
+        .find_one(doc! {"username": &r.username})
+        .await
+        .ok()
+        .flatten();
+    let (mut revoked, mut dead, mut unsupported, mut failed) = (0u64, 0u64, 0u64, 0u64);
+    let mut closed = Vec::new();
+    for d in docs {
+        let Ok(id) = d.get_object_id("_id") else {
+            continue;
+        };
+        let detector = d.get_str("secret_type").unwrap_or("");
+        let parts: BTreeMap<String, String> = d
+            .get_document("secret_parts")
+            .ok()
+            .and_then(|p| bson::from_document(p.clone()).ok())
+            .unwrap_or_default();
+        if parts.is_empty() || !scanner.can_revoke(detector) {
+            unsupported += 1;
+            continue;
+        }
+        use super::scanner::Revocation;
+        let note = match scanner.revoke(detector, &parts).await {
+            Ok(Revocation::Revoked) => {
+                revoked += 1;
+                "Revoked with the platform."
+            }
+            Ok(Revocation::AlreadyInvalid) => {
+                dead += 1;
+                "Revocation skipped: the platform already rejects this secret."
+            }
+            Ok(Revocation::Failed(why)) => {
+                failed += 1;
+                tracing::warn!(detector, %id, why, "revocation did not complete");
+                continue;
+            }
+            Err(e) => {
+                failed += 1;
+                tracing::warn!(detector, %id, error = %e, "revocation failed");
+                continue;
+            }
+        };
+        closed.push(id);
+        if let Some(u) = &user {
+            let _ = crate::framework::notes::add(&r.app, &model, &d, u, note).await;
+        }
+    }
+    if !closed.is_empty() {
+        results
+            .update_where(
+                doc! {"_id": {"$in": closed.clone()}},
+                doc! {"is_rotated": true, "rotated_at": now(), "is_verified": false, "verification_status": "invalid",
+                      "triaged_by": &r.username, "triaged_at": now()},
+            )
+            .await?;
+        sla::apply_quietly(
+            &r.app,
+            SECRET_SCAN_RESULT,
+            doc! {"_id": {"$in": closed.clone()}},
+        )
+        .await;
+        let repos = repo_stats::repos_of(&r.app, SECRET_SCAN_RESULT, &closed).await;
+        repo_stats::refresh_quietly(&r.app, repos).await;
+    }
+    let mut parts = vec![format!("{} revoked", plural(revoked, "secret", "secrets"))];
+    if dead > 0 {
+        parts.push(format!("{dead} already invalid (closed)"));
+    }
+    if unsupported > 0 {
+        parts.push(format!("{unsupported} not revocable automatically"));
+    }
+    if failed > 0 {
+        parts.push(format!("{failed} failed (see the logs)"));
+    }
+    Ok(format!("{}.", parts.join(", ")))
+}
+
 /// Bulk actions of the secret scan results' change list.
 pub fn secret_actions() -> Vec<AdminAction> {
     vec![
@@ -321,6 +409,12 @@ pub fn secret_actions() -> Vec<AdminAction> {
             )
             .await
         }),
+        AdminAction::new(
+            "revoke",
+            "Revoke selected with the platform",
+            |r| async move { revoke(&r).await },
+        )
+        .permission("change"),
         AdminAction::new("reverify", "Re-verify selected secrets", |r| async move {
             let ids: Vec<Value> = r.ids.iter().map(|i| json!(i.to_hex())).collect();
             let n = ids.len() as u64;
