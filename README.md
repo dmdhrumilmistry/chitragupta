@@ -38,11 +38,31 @@ and a task scheduler, on MongoDB and Redis.
   live ones are revoked, ones the platform already rejects are closed, and
   each closed secret gets a note saying so. Failures are logged without the
   secret.
+- **GitHub webhook** at `/webhooks/github`: with `GITHUB_WEBHOOK_SECRET`
+  set, GitHub tells Chitragupta about changes as they happen. A push queues
+  a scan of the repository (only the new commits), a secret scanning, code
+  scanning or Dependabot alert queues that repository's import, and a new
+  repository has its owner's repositories fetched. Deliveries must be
+  signed (`X-Hub-Signature-256`), are handled once each, and the answer
+  lists the tasks queued, so GitHub's delivery log shows what each did.
+- **GitHub issues**: "Open GitHub issues for selected" files an issue for
+  each chosen finding in its repository (labels from `ISSUE_LABELS`), with
+  where it is, its severity and due date and a link back; the finding's
+  page links to the issue. When the finding is closed (rotated, fixed,
+  dismissed, ...) the issue is closed with a comment saying why
+  (`close_resolved_issues`). Issues are opened in private repositories
+  only, since in a public one an issue would advertise the leak, and they
+  never contain a secret.
 - **Notes**: every secret, vulnerability and repository has a notes thread
   on its page (and at `<endpoint>/<id>/notes/` in the API), so the reason
   for a triage decision stays with the finding. Notes need the permission
   to change the object, cannot be edited, and can be deleted by their author
   or a superuser; the audit log records each without copying its text.
+- **Risk acceptance that expires**: "Accept the risk of selected for 30
+  days" (or 90, or for good) records until when (`accepted_until`, editable
+  on the vulnerability's page and filterable by "expires in 7 or 30
+  days"). Every night accepted risks past their date are reopened, given a
+  new due date and logged in the audit log (`reopen_expired_risks`).
 - **Ignore rules**: a rule names a path glob (`tests/**`, `**/*.example`;
   a single `*` stays within a directory), a Kubera detector and/or a
   repository. New findings that match an active rule are closed as false
@@ -150,6 +170,15 @@ and a task scheduler, on MongoDB and Redis.
   an OpenAPI schema at `/api/core/schema.json`. The admin's bulk actions run
   through the API too (`<endpoint>/actions/<name>/` with `{"ids": [...]}`),
   audited the same way.
+- **Metrics** at `/metrics` for Prometheus, with
+  `Authorization: Bearer <METRICS_TOKEN>`: open findings by kind and
+  severity, overdue and unassigned findings, live secrets, repositories
+  and stale ones (not scanned for a week), and queued tasks. Counts only,
+  no names.
+- **Keyboard shortcuts** in the admin (`?` lists them): `j`/`k` move
+  through a list, `x` selects a row, `o` opens it, `a` picks an action,
+  `n`/`p` change page, `g` then `h`, `o`, `s` or `t` go home, to the
+  overview, search or tasks.
 - **MCP server** at `/mcp` (and `chitragupta mcp` on stdio), so assistants
   and agents can do what people do in the admin; see [MCP](#mcp).
 
@@ -239,7 +268,9 @@ number of workers can share one Redis queue.
 | `verify_secrets` | `ids`, `concurrency=10` | |
 | `reverify_open_secrets` | `limit=5000`, `concurrency=10` | 03:00 daily |
 | `refresh_repo_stats` | | 04:00 daily |
+| `reopen_expired_risks` | | 04:15 daily |
 | `update_due_dates` | | 04:30 daily |
+| `close_resolved_issues` | | 04:45 daily |
 | `send_digest` | `days=7` | 08:00 Mondays |
 | `remind_deadlines` | `days` (default `REMINDER_DAYS`) | 07:00 Monday to Friday |
 
@@ -357,12 +388,30 @@ all. The main ones:
 | `EMAIL_FROM` | `Chitragupta <chitragupta@localhost>` | Sender |
 | `NOTIFY_ASSIGNEES` | `true` | Email people when a finding is assigned to them |
 | `REMINDER_DAYS` | `3` | Deadline reminders cover findings due within this many days |
+| `GITHUB_WEBHOOK_SECRET` | | Secret of the GitHub webhook; unset, `/webhooks/github` is off |
+| `ISSUE_LABELS` | `security` | Labels of GitHub issues opened for findings (comma-separated) |
+| `METRICS_TOKEN` | | Bearer token for `/metrics`; unset, the endpoint is off |
 | `WORKER_CONCURRENCY`, `TASK_TIME_LIMIT` | `4`, `1800` | |
 
 The GitHub App needs read access to *Metadata*, *Contents*, *Members*
 (organization), *Dependabot alerts*, *Code scanning alerts* and *Secret
-scanning alerts*. A personal access token needs the matching scopes (`repo`,
+scanning alerts*, and *Issues* (read and write) to open and close issues for
+findings. A personal access token needs the matching scopes (`repo`,
 `read:org`, `security_events`).
+
+To receive the webhook, add one to the GitHub App (or to each organization)
+with the payload URL `https://<your host>/webhooks/github`, content type
+`application/json`, the secret in `GITHUB_WEBHOOK_SECRET`, and the events
+*Pushes*, *Repositories*, *Secret scanning alerts*, *Code scanning alerts*
+and *Dependabot alerts*. A Prometheus scrape job:
+
+```yaml
+- job_name: chitragupta
+  metrics_path: /metrics
+  authorization: {credentials: <METRICS_TOKEN>}
+  static_configs: [{targets: ["chitragupta.example.com"]}]
+  scheme: https
+```
 
 ## Development
 

@@ -135,8 +135,16 @@ fn sanitize_pairs(raw: &str) -> Option<String> {
     })
 }
 
+/// Paths whose bodies reach the handler byte for byte: signed webhooks
+/// must be checked against exactly what was sent.
+pub const RAW_BODY_PREFIXES: &[&str] = &["/webhooks/"];
+
 pub async fn sanitizer(State(app): State<App>, req: Request, next: Next) -> Response {
-    if !app.settings.sanitizer_enabled {
+    if !app.settings.sanitizer_enabled
+        || RAW_BODY_PREFIXES
+            .iter()
+            .any(|p| req.uri().path().starts_with(p))
+    {
         return next.run(req).await;
     }
     let (mut parts, body) = req.into_parts();

@@ -308,6 +308,14 @@ pub fn register(b: &mut AppBuilder) {
                     .verbose("due")
                     .help("When the fix is due, from SLA_DAYS and the severity. Empty once closed."),
             )
+            .field(
+                Field::new("issue_url", FieldKind::Url { max_length: 500 })
+                    .optional()
+                    .read_only()
+                    .verbose("GitHub issue")
+                    .help("The issue opened for this finding (\"Open GitHub issues for selected\")."),
+            )
+            .field(Field::bool("issue_closed").hidden())
             .ordering(&["-created_at"])
             .index(&["repo", "fingerprint"])
             .index(&["assignee"])
@@ -428,6 +436,25 @@ pub fn register(b: &mut AppBuilder) {
                         "When the fix is due, from SLA_DAYS and the severity. Empty once closed.",
                     ),
             )
+            .field(
+                Field::datetime("accepted_until")
+                    .optional()
+                    .expiry()
+                    .verbose("risk accepted until")
+                    .help(
+                        "An accepted risk is reopened after this date. Empty: accepted for good.",
+                    ),
+            )
+            .field(
+                Field::new("issue_url", FieldKind::Url { max_length: 500 })
+                    .optional()
+                    .read_only()
+                    .verbose("GitHub issue")
+                    .help(
+                        "The issue opened for this finding (\"Open GitHub issues for selected\").",
+                    ),
+            )
+            .field(Field::bool("issue_closed").hidden())
             .unique_together(&["asset", "source", "external_id"])
             .index(&["assignee"])
             .index(&["due_at"])
@@ -479,12 +506,14 @@ pub fn register(b: &mut AppBuilder) {
                     "asset__repo",
                     "asset__repo__owner__name",
                     "due_at",
+                    "accepted_until",
                     "assignee",
                     "last_seen_at",
                     "created_at",
                 ],
                 list_per_page: 100,
                 actions: super::triage::vulnerability_actions(),
+                links: Some(vulnerability_links),
                 open_query: "state__in=open,in_progress",
                 notes: true,
                 ..Default::default()
@@ -595,11 +624,26 @@ impl Model for Asset {
 
 /// The secret's line on GitHub, at the commit it was found in.
 fn secret_links(d: &Document) -> Vec<(String, String)> {
-    d.get_str("link")
+    let mut links: Vec<(String, String)> = d
+        .get_str("link")
         .ok()
         .filter(|l| l.starts_with("https://"))
         .map(|l| vec![("View on GitHub".to_string(), l.to_string())])
-        .unwrap_or_default()
+        .unwrap_or_default();
+    links.extend(issue_link(d));
+    links
+}
+
+/// The finding's GitHub issue, if one was opened.
+fn issue_link(d: &Document) -> Option<(String, String)> {
+    d.get_str("issue_url")
+        .ok()
+        .filter(|l| l.starts_with("https://"))
+        .map(|l| ("GitHub issue".to_string(), l.to_string()))
+}
+
+fn vulnerability_links(d: &Document) -> Vec<(String, String)> {
+    issue_link(d).into_iter().collect()
 }
 
 #[cfg(test)]

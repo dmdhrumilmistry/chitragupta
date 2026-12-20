@@ -82,6 +82,11 @@ pub struct Settings {
     /// (`REMINDER_DAYS`).
     pub reminder_days: u32,
 
+    /// Bearer token for `GET /metrics` (`METRICS_TOKEN`). Unset: no metrics.
+    pub metrics_token: Option<String>,
+    /// Labels put on GitHub issues opened for findings (`ISSUE_LABELS`).
+    pub issue_labels: Vec<String>,
+
     pub github: GitHubSettings,
     pub scan: ScanSettings,
     pub alerts: AlertSettings,
@@ -144,6 +149,9 @@ pub struct GitHubSettings {
     pub installation_id: Option<u64>,
     /// A personal access token, used when no GitHub App is configured.
     pub token: Option<String>,
+    /// Secret of the GitHub webhook (`GITHUB_WEBHOOK_SECRET`). Unset: the
+    /// webhook endpoint is off.
+    pub webhook_secret: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -200,7 +208,13 @@ pub const DEFAULT_SCHEDULE: &[(&str, &str, &str)] = &[
         "reverify_open_secrets",
         "0 3 * * *",
     ),
+    ("reopen_expired_risks", "reopen_expired_risks", "15 4 * * *"),
     ("update_due_dates", "update_due_dates", "30 4 * * *"),
+    (
+        "close_resolved_issues",
+        "close_resolved_issues",
+        "45 4 * * *",
+    ),
     // Mondays at 08:00 UTC.
     ("send_digest", "send_digest", "0 8 * * 1"),
     // Weekdays at 07:00 UTC.
@@ -396,6 +410,8 @@ impl Settings {
                 .unwrap_or_else(|| "Chitragupta <chitragupta@localhost>".into()),
             notify_assignees: flag(&["NOTIFY_ASSIGNEES"], true)?,
             reminder_days: number(&["REMINDER_DAYS"], 3u32)?,
+            metrics_token: var(&["METRICS_TOKEN"]),
+            issue_labels: list(&["ISSUE_LABELS"], "security"),
             github: GitHubSettings {
                 api_url: var(&["GITHUB_API_URL"])
                     .unwrap_or_else(|| "https://api.github.com".into())
@@ -406,6 +422,7 @@ impl Settings {
                 private_key,
                 installation_id,
                 token: var(&["GITHUB_TOKEN"]),
+                webhook_secret: var(&["GITHUB_WEBHOOK_SECRET"]),
             },
             scan: ScanSettings {
                 verify: flag(&["SCAN_VERIFY"], true)?,
@@ -484,6 +501,8 @@ impl Settings {
             email_from: "Chitragupta <chitragupta@localhost>".into(),
             notify_assignees: true,
             reminder_days: 3,
+            metrics_token: None,
+            issue_labels: vec!["security".into()],
             github: GitHubSettings {
                 api_url: "https://api.github.com".into(),
                 ..Default::default()

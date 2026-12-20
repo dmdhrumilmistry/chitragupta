@@ -16,12 +16,16 @@ use crate::framework::auth::Identity;
 
 pub const PREFIX: &str = "/api/core";
 
-/// The core app's routes: the REST API under [`PREFIX`], the overview and
-/// the MCP server (`/mcp`).
+/// The core app's routes: the REST API under [`PREFIX`], the overview, the
+/// MCP server (`/mcp`), the GitHub webhook (`/webhooks/github`) and the
+/// Prometheus metrics (`/metrics`).
 pub fn router() -> axum::Router<App> {
-    api_router().merge(crate::framework::mcp::routes(std::sync::Arc::new(
-        super::mcp::server(),
-    )))
+    api_router()
+        .merge(crate::framework::mcp::routes(std::sync::Arc::new(
+            super::mcp::server(),
+        )))
+        .merge(super::webhooks::routes())
+        .merge(super::metrics::routes())
 }
 
 /// The REST API (what MCP tools call).

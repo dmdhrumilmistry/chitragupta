@@ -13,7 +13,7 @@ leaked secrets (secret-scan-results, found by Kubera and GitHub secret scanning)
 (Dependabot and code scanning), with owners, due dates, notes and an audit log.\n\
 Start with get_overview for the big picture, list_models for what exists and what you may do, \
 and search or list_objects to find things. Triage with run_action (e.g. mark_false_positive, \
-reverify, revoke for secrets; mark_in_progress, mark_accepted_risk for vulnerabilities), assign with \
+reverify, revoke for secrets; mark_in_progress, accept_risk_30, accept_risk_90, mark_accepted_risk for vulnerabilities), assign with \
 update_object, and record why with add_note. Every change is made as your user and audited.\n\
 Secret values are always masked here; never ask for them and never put one in a note.";
 

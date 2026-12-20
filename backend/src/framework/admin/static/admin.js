@@ -47,15 +47,111 @@
     const scrim = document.getElementById("scrim");
     if (scrim) scrim.addEventListener("click", () => setNav(false));
 
-    // "/" focuses search; Escape closes the drawer.
+    // Keyboard shortcuts ("?" lists them). Escape closes the drawer.
+    const help = document.getElementById("kb-help");
+    const openHelp = () => help && !help.open && help.showModal();
+    document.querySelectorAll("[data-kb-help]").forEach((b) => b.addEventListener("click", openHelp));
+    const rows = () => [...document.querySelectorAll("#result_list tbody tr")].filter((tr) => tr.querySelector("a"));
+    let current = -1;
+    const mark = (i) => {
+      const list = rows();
+      if (!list.length) return;
+      current = Math.max(0, Math.min(list.length - 1, i));
+      list.forEach((tr, n) => tr.classList.toggle("kb-current", n === current));
+      const tr = list[current];
+      tr.scrollIntoView({ block: "nearest" });
+      const link = tr.querySelector("a");
+      if (link) link.focus({ preventScroll: true });
+    };
+    const go = (url) => (window.location.href = url);
+    const pageLink = (dir) => {
+      const here = document.querySelector(".paginator .this-page");
+      let el = here && (dir > 0 ? here.nextElementSibling : here.previousElementSibling);
+      while (el && el.tagName !== "A" && el.classList.contains("gap")) el = dir > 0 ? el.nextElementSibling : el.previousElementSibling;
+      return el && el.tagName === "A" ? el.href : null;
+    };
+    let pendingG = 0;
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") setNav(false);
-      const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "");
-      if (e.key === "/" && !typing && !e.metaKey && !e.ctrlKey) {
-        const q = document.getElementById("global-q");
-        if (q) {
+      const el = document.activeElement;
+      const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(el?.tagName || "") || el?.isContentEditable;
+      if (typing || e.metaKey || e.ctrlKey || e.altKey || (help && help.open)) return;
+      const k = e.key;
+      if (pendingG && Date.now() - pendingG < 1200) {
+        pendingG = 0;
+        const to = { h: "/admin/", o: "/admin/dashboard/", s: "/admin/search/", t: "/admin/tasks/" }[k];
+        if (to) {
           e.preventDefault();
-          q.focus();
+          go(to);
+        }
+        return;
+      }
+      pendingG = 0;
+      const box = () => rows()[current]?.querySelector(".action-select");
+      switch (k) {
+        case "/": {
+          const q = document.getElementById("global-q");
+          if (q) {
+            e.preventDefault();
+            q.focus();
+          }
+          return;
+        }
+        case "?":
+          e.preventDefault();
+          openHelp();
+          return;
+        case "g":
+          pendingG = Date.now();
+          return;
+        case "j":
+        case "k":
+          if (!rows().length) return;
+          e.preventDefault();
+          mark(current < 0 ? 0 : current + (k === "j" ? 1 : -1));
+          return;
+        case "x": {
+          const c = box();
+          if (!c) return;
+          e.preventDefault();
+          c.checked = !c.checked;
+          c.dispatchEvent(new Event("change", { bubbles: true }));
+          return;
+        }
+        case "A": {
+          const all = document.getElementById("toggle");
+          if (!all) return;
+          e.preventDefault();
+          all.checked = !all.checked;
+          all.dispatchEvent(new Event("change", { bubbles: true }));
+          return;
+        }
+        case "o":
+        case "Enter": {
+          if (current < 0 || (k === "Enter" && el && el.tagName === "A" && !rows()[current]?.contains(el))) return;
+          const a = rows()[current]?.querySelector("a");
+          if (a) {
+            e.preventDefault();
+            go(a.href);
+          }
+          return;
+        }
+        case "a": {
+          const sel = document.getElementById("action-select");
+          if (sel) {
+            e.preventDefault();
+            sel.focus();
+          }
+          return;
+        }
+        case "n":
+        case "p": {
+          const url = pageLink(k === "n" ? 1 : -1);
+          if (url) {
+            e.preventDefault();
+            go(url);
+          }
+          return;
         }
       }
     });
